@@ -234,6 +234,22 @@ export async function convertPack(
     }
   }
 
+  // Overlays: say which version's content was used, so a texture that differs
+  // from what an older Java client shows is explained, not a mystery.
+  for (const o of merge.overlays) {
+    const where = merge.packs.length > 1 ? `${o.pack}: ` : "";
+    for (const applied of o.applied) {
+      ctx.report.converted("overlays", `${where}${applied.directory}`, [
+        `${applied.files} asset file(s) applied over the base pack (Java pack format ${o.target})`,
+      ]);
+    }
+    if (o.skipped.length > 0) {
+      ctx.report.converted("overlays", `${where}${o.skipped.length} overlay(s) for other versions`, [
+        `not applied — the pack's newest target is format ${o.target ?? "unknown"}: ${o.skipped.join(", ")}`,
+      ]);
+    }
+  }
+
   const now = (): number =>
     typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now();
   beginTimings(timings);

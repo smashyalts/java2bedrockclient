@@ -3,6 +3,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import { readZipDetailed } from "../io/zip.js";
 import type { VirtualFs } from "../io/vfs.js";
 import { parseLenientJson } from "../java/json.js";
+import { repairPngStream } from "../image/png.js";
 
 /**
  * Lossless verifier for the pack optimizer.
@@ -346,11 +347,24 @@ export function decodeReferencePng(bytes: Uint8Array): Rgba16Image | undefined {
     data: Uint8Array;
     tabs: { PLTE?: number[]; tRNS?: number | number[] | Uint8Array };
   };
+  const upngDecode = (b: Uint8Array): typeof png => {
+    const buf = b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+    return (UPNG as unknown as { decode(b: ArrayBuffer): typeof png }).decode(buf);
+  };
   try {
-    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-    png = (UPNG as unknown as { decode(b: ArrayBuffer): typeof png }).decode(buf);
+    png = upngDecode(bytes);
   } catch {
-    return undefined;
+    // "Protected" packs (ItemsAdder and others) ship PNGs with every chunk CRC
+    // and the zlib checksum deliberately wrong. Java ignores both and shows
+    // the pixels, so that is the image the comparison must use. UPNG skips
+    // chunk CRCs already; recompute only the zlib checksum and decode again.
+    const repaired = repairPngStream(bytes);
+    if (repaired === undefined) return undefined;
+    try {
+      png = upngDecode(repaired);
+    } catch {
+      return undefined;
+    }
   }
   const { width, height, depth, ctype, data, tabs } = png;
   const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[ctype];

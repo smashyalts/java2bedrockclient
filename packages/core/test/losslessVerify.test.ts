@@ -108,6 +108,21 @@ describe("reference PNG decoder", () => {
     expect(img.data[7]).toBe(65535);
   });
 
+  it("reads 'protected' PNGs with broken CRCs and zlib checksum, as Java does", () => {
+    const clean = rgba8(8, 8, 9);
+    const bad = clean.slice();
+    const v = new DataView(bad.buffer);
+    let o = 8;
+    while (o + 12 <= bad.length) {
+      const len = v.getUint32(o);
+      const type = String.fromCharCode(...bad.subarray(o + 4, o + 8));
+      if (type === "IDAT") bad[o + 8 + len - 1]! ^= 0xff; // last adler32 byte
+      v.setUint32(o + 8 + len, 0xdeadbeef); // every chunk CRC
+      o += 12 + len;
+    }
+    expect(decodeReferencePng(bad)!.data).toEqual(decodeReferencePng(clean)!.data);
+  });
+
   it("keeps 16-bit precision", () => {
     const img = decodeReferencePng(rgba16Png())!;
     expect(img.data[0]).toBe(13);

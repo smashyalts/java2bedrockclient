@@ -144,7 +144,7 @@ available here, so client-side cells say "untested" rather than guess.
 |---|---|---|
 | Legacy packs (no/old `pack_format`, CMD overrides) | supported | resourcepack-66b2dcc, packitriedtoconvert convert, 0 errors |
 | `pack_format` 64–107 (1.21.x – 26.x), `items/*.json` model definitions | supported | pack_3 (64), UltimateRPG (70), CropAndKettle and Stellarity (88) convert, 0 errors |
-| **Overlays** (`pack.mcmeta` `overlays`, 1.20.2+) | **unsupported — overlay folders are ignored** | 8 of 16 surveyed packs use them; generated_4 has 12,267 overlay files (BetterModel models/textures, ItemsAdder item definitions), Stellarity 18, UltimateRPG 26 |
+| Overlays (`pack.mcmeta` `overlays`, 1.20.2+) | supported (added after review): overlays covering the newest format the pack targets are applied, in list order; additive files merge | 8 of 16 surveyed packs use them; generated_4 has 12,267 overlay files. `test/overlays.test.ts` |
 | PNG colour types 0/2/3/4/6, depths 1–16, tRNS, Adam7 | supported (colour keys fixed here) | matches Pillow 9/9 |
 | 16-bit PNGs | kept bit-exact by the optimizer (fixed here) | verifier |
 | Protected zips (fake sizes) | supported | packitriedtoconvert |
@@ -162,27 +162,41 @@ available here, so client-side cells say "untested" rather than guess.
   (Stellarity 3,512 of 3.17 MB; CropAndKettle 0). Dropped.
 - **oxipng level 6 vs 4** (shown above). Dropped.
 
-## Decisions for you
+## Overlay support (added after review)
 
-Each needs a product call; the trade-offs are measured.
+Old code → new, default mode, one run each; verifier passes on every pack:
 
-1. **Overlays.** Applying them means choosing which Java client version the
-   conversion mimics (overlays apply only inside their `formats` range). The
-   newest version is the obvious candidate. On generated_4 that brings in ~12k
-   BetterModel/ItemsAdder files the conversion currently never sees.
-2. **Indexed PNG deflate level 9 → 8** (default path): deflate time −37%
-   (−7.4 s single-thread on packitriedtoconvert), output +0.024%.
-3. **pako for zip text entries by default**, not only in max mode: −1.9 … −4.6%
-   of text bytes, +0.1 … +1 s per build.
-4. **pako for the PNG encoder's IDAT** by default: −1.2 … −2.7% PNG bytes,
-   1.6–2.6× the deflate time (+45 s single-thread on packitriedtoconvert,
-   spread over the pool in the browser).
-5. **Zopfli for zip text entries in the Node CLI/API's max mode:** −11.4%
-   text bytes on packitriedtoconvert, 333 s.
-6. **Reproducible by default:** derive the manifest version from a content hash
-   instead of the clock. Re-converting unchanged content would then *not* force
-   a client re-download; whether Bedrock accepts a non-increasing version was
-   not testable here.
-7. **Client testing:** a headless Bedrock client isn't available to me; one
-   in-game load of a max-compression pack by a tester would close the last
-   untested cell.
+| Pack | Output files | Report: converted / approximated / skipped |
+|---|---:|---|
+| generated_4 (BetterModel + ItemsAdder overlays) | 4,008 → 5,391 | 1,328 / 1,037 / 57,557 → 1,895 / 1,384 / 57,620 |
+| pack_6 | 2,218 → 2,219 | 1,521 / 634 / 515 → 1,527 / 636 / 513 |
+| UltimateRPG | 2,122 → 2,122 | 1,066 / 1,139 / 45 → 1,069 / 1,140 / 44 |
+| pack_2 (Nexo) | 1,029 → 1,029 | 197 / 113 / 86 → 199 / 113 / 86 |
+| Stellarity (shader-only overlays) | 1,147 → 1,147 | 437 / 536 / 448 → 439 / 536 / 448 |
+
+The extra "converted" lines include one report entry per applied overlay.
+generated_4 also surfaced a verifier gap: its `pack.png` has every chunk CRC
+and the zlib checksum deliberately broken (ItemsAdder protection). Java
+ignores both; the verifier's decoder now does too, by recomputing only the
+zlib checksum before UPNG decodes it.
+
+## Decisions (resolved after review)
+
+1. **Overlays: done.** Resolved for the newest Java pack format the pack
+   itself targets (its `pack_format`, `min_format`, or the highest overlay
+   lower bound), since Geyser servers run current Java. Matching overlays apply
+   in list order; lang/sounds/atlases/fonts merge with the base; every overlay
+   folder is removed afterwards. The report names what was applied and what was
+   left out.
+2. **Indexed PNG deflate level 9 → 8: done** (−37% deflate time, +0.024% size).
+3. **pako for PNG IDATs, max mode only: measured, not added.** Once oxipng runs
+   on every PNG, re-deflating IDATs with pako first saves 0 bytes on pack_3 and
+   1 byte on resourcepack-66b2dcc: oxipng's own deflate already beats it.
+4. **Zopfli in max mode: not added.** Over today's max mode it would take
+   another ~2.0% off pack_3, ~0.45% off CropAndKettle and ~0.4% off
+   packitriedtoconvert (text entries; +0.2% more from PNG IDATs), at minutes
+   per pack, and only in Node: its wasm does not run in the browser.
+5. **Reproducible by default: left as is.** The manifest version stays
+   wall-clock unless `buildTime` / `SOURCE_DATE_EPOCH` is set.
+6. **Client testing** is still open: one in-game load of a max-compression
+   pack by a tester would close the last untested cell.
