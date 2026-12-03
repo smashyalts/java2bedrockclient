@@ -151,6 +151,7 @@ export async function convertPack(
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,
+    buildTime: options?.buildTime ?? Math.floor(Date.now() / 1000),
   };
 
   const timings = new Timings();
@@ -297,7 +298,7 @@ export async function convertPack(
   if (meResult.models.length > 0) {
     const meVfs = new VirtualFs();
     for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
-    modelEngineInput = writeZip(meVfs);
+    modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime });
     ctx.report.converted(
       "modelengine",
       `${meResult.models.length} ModelEngine model(s) from .bbmodel blueprints`,
@@ -312,7 +313,7 @@ export async function convertPack(
   const hasMappings = Object.keys(ctx.geyserMappings.items).length > 0;
   const hasBlocks = Object.keys(ctx.geyserBlocks).length > 0;
   const zipStart = now();
-  const mcpack = writeZip(ctx.bedrock);
+  const mcpack = writeZip(ctx.bedrock, { mtime: opts.buildTime, maxCompression: opts.maxCompression });
   timings.stage("zip.write", now() - zipStart);
   return {
     mcpack,

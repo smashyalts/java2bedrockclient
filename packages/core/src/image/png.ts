@@ -2,6 +2,7 @@ import { decode } from "fast-png";
 import UPNG from "upng-js";
 import { unzlibSync, zlibSync } from "fflate";
 import { timeOp } from "../report/timings.js";
+import { crc32 } from "../util/crc32.js";
 
 /** Always 8-bit RGBA. */
 export interface RgbaImage {
@@ -106,6 +107,13 @@ function decodePngUntimed(bytes: Uint8Array): RgbaImage {
 
   const maxVal = depth === 16 ? 65535 : (1 << Math.min(depth, 8)) - 1;
   const to8 = (v: number): number => Math.round((v / maxVal) * 255);
+  // Greyscale and RGB images carry transparency as a single colour key in
+  // tRNS, compared against the raw samples: every pixel of exactly that colour
+  // is fully transparent. Without this the "transparent" background of such a
+  // texture comes out as an opaque block of the key colour.
+  const key = palette === undefined && transparency !== undefined && transparency.length > 0 ? transparency : undefined;
+  const grayKey = channels === 1 && key !== undefined ? Number(key[0]) : -1;
+  const rgbKey = channels === 3 && key !== undefined && key.length >= 3 ? [Number(key[0]), Number(key[1]), Number(key[2])] : undefined;
 
   for (let i = 0; i < width * height; i++) {
     let r = 0;
@@ -119,6 +127,7 @@ function decodePngUntimed(bytes: Uint8Array): RgbaImage {
       a = entry.length > 3 ? entry[3]! : transparency?.[idx] !== undefined ? Number(transparency[idx]) : 255;
     } else if (channels === 1) {
       r = g = b = to8(src[i]!);
+      if (src[i] === grayKey) a = 0;
     } else if (channels === 2) {
       r = g = b = to8(src[i * 2]!);
       a = to8(src[i * 2 + 1]!);
@@ -126,6 +135,7 @@ function decodePngUntimed(bytes: Uint8Array): RgbaImage {
       r = to8(src[i * 3]!);
       g = to8(src[i * 3 + 1]!);
       b = to8(src[i * 3 + 2]!);
+      if (rgbKey !== undefined && src[i * 3] === rgbKey[0] && src[i * 3 + 1] === rgbKey[1] && src[i * 3 + 2] === rgbKey[2]) a = 0;
     } else {
       r = to8(src[i * 4]!);
       g = to8(src[i * 4 + 1]!);
@@ -265,22 +275,6 @@ export function encodePng(image: RgbaImage): Uint8Array {
 
 /* ---------- Indexed (palette) PNG encoder — lossless when ≤256 colours ---------- */
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(bytes: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 export function pngChunk(type: string, data: Uint8Array): Uint8Array {
   const out = new Uint8Array(12 + data.length);
   const view = new DataView(out.buffer);
@@ -298,12 +292,23 @@ export function pngChunk(type: string, data: Uint8Array): Uint8Array {
  */
 export function encodeIndexedPng(image: RgbaImage): Uint8Array | undefined {
   const { width, height, data } = image;
+  // Count colours a run at a time: atlases are mostly long runs of one
+  // transparent colour, and a Map update per pixel dominated the encode.
   const seen = new Map<number, number>();
+  let runKey = -1;
+  let runLength = 0;
   for (let i = 0; i < data.length; i += 4) {
     const key = ((data[i]! << 24) | (data[i + 1]! << 16) | (data[i + 2]! << 8) | data[i + 3]!) >>> 0;
-    seen.set(key, (seen.get(key) ?? 0) + 1);
-    if (seen.size > 256) return undefined;
+    if (key === runKey) {
+      runLength++;
+      continue;
+    }
+    if (runLength > 0) seen.set(runKey, (seen.get(runKey) ?? 0) + runLength);
+    if (!seen.has(key) && seen.size >= 256) return undefined;
+    runKey = key;
+    runLength = 1;
   }
+  if (runLength > 0) seen.set(runKey, (seen.get(runKey) ?? 0) + runLength);
   // Sort: transparent entries first (shortest tRNS chunk), then by frequency
   // descending — frequently-used colors get lower indices which slightly
   // improves deflate compression of the indexed scanline data.
@@ -323,13 +328,19 @@ export function encodeIndexedPng(image: RgbaImage): Uint8Array | undefined {
   const rowBytes = Math.ceil((width * depth) / 8);
   // Filter 0 per scanline; palette indices carry no gradient for filters to exploit.
   const raw = new Uint8Array((rowBytes + 1) * height);
+  let lastKey = -1;
+  let lastIndex = 0;
   for (let y = 0; y < height; y++) {
     const rowStart = y * (rowBytes + 1);
     for (let x = 0; x < width; x++) {
       const p = (y * width + x) * 4;
       const key = ((data[p]! << 24) | (data[p + 1]! << 16) | (data[p + 2]! << 8) | data[p + 3]!) >>> 0;
+      if (key !== lastKey) {
+        lastKey = key;
+        lastIndex = indexOf.get(key)!;
+      }
       const bitPos = x * depth;
-      raw[rowStart + 1 + (bitPos >> 3)]! |= indexOf.get(key)! << (8 - depth - (bitPos & 7));
+      raw[rowStart + 1 + (bitPos >> 3)]! |= lastIndex << (8 - depth - (bitPos & 7));
     }
   }
 
@@ -510,24 +521,25 @@ export function firstFrame(image: RgbaImage): RgbaImage {
  */
 export function alphaBleed(image: RgbaImage): void {
   const { width, height, data } = image;
-  // Seed with all opaque pixels, then fill only their direct neighbors.
+  const stride = width * 4;
+  // Only RGB of fully transparent pixels is written, never alpha, so which
+  // pixels count as sources is fixed by the input and the scan order cannot
+  // change the result. Neighbours are tried right, left, down, up; the first
+  // non-transparent one wins. Written without a per-pixel offsets array: on
+  // large, mostly transparent atlases that allocation was ~20% of a build.
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      if (data[idx * 4 + 3]! > 0) continue;
-      // Find nearest opaque neighbor (4-connectivity).
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-        const nIdx = ny * width + nx;
-        if (data[nIdx * 4 + 3]! > 0) {
-          data[idx * 4] = data[nIdx * 4]!;
-          data[idx * 4 + 1] = data[nIdx * 4 + 1]!;
-          data[idx * 4 + 2] = data[nIdx * 4 + 2]!;
-          break;
-        }
-      }
+      const i = y * stride + x * 4;
+      if (data[i + 3] !== 0) continue;
+      let n = -1;
+      if (x + 1 < width && data[i + 7] !== 0) n = i + 4;
+      else if (x > 0 && data[i - 1] !== 0) n = i - 4;
+      else if (y + 1 < height && data[i + stride + 3] !== 0) n = i + stride;
+      else if (y > 0 && data[i - stride + 3] !== 0) n = i - stride;
+      if (n < 0) continue;
+      data[i] = data[n]!;
+      data[i + 1] = data[n + 1]!;
+      data[i + 2] = data[n + 2]!;
     }
   }
 }

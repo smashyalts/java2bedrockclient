@@ -84,6 +84,19 @@ describe("lossless pack optimizer", () => {
     expect(() => decodePng(out.read(png)!)).not.toThrow();
   });
 
+  it("hands every PNG to an injected recompressor, small ones included", async () => {
+    const seen: number[] = [];
+    const recompressor = {
+      async run(pngs: Uint8Array[]) {
+        for (const p of pngs) seen.push(p.length);
+        return pngs.map(() => undefined);
+      },
+    };
+    await convertPack(dupePackZip(), { packName: "Pool", maxCompression: true, recompressor });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(Math.min(...seen)).toBeLessThan(4096); // the in-process floor does not apply
+  });
+
   it("respects optimizePack: false", async () => {
     const result = await convertPack(dupePackZip(), { packName: "NoOpt", optimizePack: false });
     const out = readZip(result.mcpack);

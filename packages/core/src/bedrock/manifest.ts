@@ -20,6 +20,8 @@ export interface ManifestOptions {
   description: string;
   version?: [number, number, number];
   minEngineVersion?: [number, number, number];
+  /** Unix seconds the version is derived from; defaults to now. */
+  buildTime?: number;
 }
 
 /**
@@ -34,13 +36,12 @@ export interface ManifestOptions {
  * seen, so it kept serving the old one and the change looked like it had been
  * ignored. Each field is 16 bits, so seconds still give ~136 years of headroom.
  */
-function timestampVersion(): [number, number, number] {
-  const seconds = Math.floor(Date.now() / 1000);
+export function timestampVersion(seconds = Math.floor(Date.now() / 1000)): [number, number, number] {
   return [1, Math.floor(seconds / 65536) % 65536, seconds % 65536];
 }
 
 export function buildManifest(options: ManifestOptions): object {
-  const version = options.version ?? timestampVersion();
+  const version = options.version ?? timestampVersion(options.buildTime);
   return {
     format_version: 2,
     header: {

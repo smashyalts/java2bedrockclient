@@ -1,0 +1,188 @@
+# Results
+
+Every number below was measured on the six real packs in BASELINE.md;
+every size change was checked by the lossless verifier. Scripts are in this
+folder, raw numbers in `results/`.
+
+## Default conversion, before → after (5 runs each, medians, sequential, idle machine)
+
+| Pack | Input MB | .mcpack MB before → after | Δ size | Files | Build ms (median of 5) before → after | Peak RSS MB before → after | Byte-identical rebuilds before → after |
+|---|---:|---:|---:|---:|---:|---:|---|
+| CropAndKettle-v1.3.12-Resource-Pack | 7.73 | 7.65 → 7.49 | -2.2% | 1791 → 1791 | 4046 → 3965 (-2%) | 249 → 257 | no → yes |
+| pack_3 | 1.22 | 1.24 → 1.21 | -2.6% | 1056 → 1056 | 1470 → 1368 (-7%) | 263 → 262 | no → yes |
+| packitriedtoconvert | 6.85 | 52.90 → 52.57 | -0.6% | 15122 → 15122 | 77934 → 57329 (-26%) | 2249 → 786 | no → yes |
+| resourcepack-66b2dcc | 1.93 | 1.10 → 1.01 | -8.4% | 1229 → 1229 | 2046 → 2264 (+11%) | 219 → 227 | no → yes |
+| Stellarity-5.5.5-RP | 5.26 | 4.51 → 4.38 | -2.8% | 1147 → 1147 | 1307 → 1380 (+6%) | 233 → 245 | no → yes |
+| UltimateRPGSurvivalTexturepack-1.21.4+ | 3.14 | 1.02 → 0.94 | -7.6% | 2122 → 2122 | 3280 → 2783 (-15%) | 270 → 270 | no → yes |
+
+The `zip.write` stage got slower (114 → 505 ms on CropAndKettle, 1.1 → 4.2 s on
+packitriedtoconvert) because every entry is now deflated to see whether it
+shrinks. That is the price of the PNG-in-zip savings, and it is why the two
+small sound-heavy packs build 6–11% slower at the median even though their
+fastest runs barely moved (Stellarity 1,220 → 1,321 ms, resourcepack 2,039 →
+1,983 ms). On the large pack the encoder work dominates: −26% time, −65% peak
+memory.
+
+"After" builds pin `--build-time`, so repeat builds are compared byte for
+byte; "before" has no way to pin it.
+
+Where the default-path gains come from:
+
+| Change | Effect | Proof it is lossless |
+|---|---|---|
+| Zip: deflate every entry, keep it only where smaller (PNG/OGG were always stored, tiny text was deflated even when it grew) | PNG zip bytes −0.7% … −18.8% per pack (resourcepack −18.8%, Ultimate −12.9%, CropAndKettle −6.1%, pack_3 −5.9%, Stellarity −4.4%) | Zip-level only; Python `zipfile.testzip()` and Info-ZIP `unzip -t` pass; verifier passes |
+| `alphaBleed` without a per-pixel allocation | packitriedtoconvert 79.6 s → 65.4 s | same SHA-256 output; 2000-image oracle test vs the old code |
+| Indexed encoder counts colours a run at a time, caches the last index | 65.4 s → 46.8 s (`png.encode.indexed` 43.4 s → 27.7 s) | same SHA-256 output |
+| geometryStage flushes encodes every 32 M queued pixels instead of once at the end | peak RSS 2,237 MB → 767 MB | same SHA-256 output |
+
+## Max compression, before → after
+
+Max mode (the web app's "Maximum compression" box) now
+1. hands **every** PNG to the oxipng pool, not only files ≥ 4 KB, and
+2. deflates each zip entry with both fflate and pako (a zlib port, already in the
+   bundle via fast-png) and keeps the smaller.
+
+Node, oxipng level 4 run in-process through the same codec the browser pool
+uses (`bench/oxipngRecompressor.ts`), one run each:
+
+| Pack | Max before | Max after | Δ | Verifier | Reproducible |
+|---|---:|---:|---:|---|---|
+| pack_3 | 1,208,024 | 1,151,036 | −4.7% | pass | yes |
+| Stellarity | 4,466,762 | 4,259,299 | −4.6% | pass | yes |
+| resourcepack-66b2dcc | 1,042,317 | 965,592 | −7.4% | pass | yes |
+| UltimateRPG | 999,539 | 902,062 | −9.8% | pass | yes |
+| CropAndKettle | 7,615,037 | 7,369,009 | −3.2% | pass | yes |
+
+The extra work is real: single-threaded in Node, max mode went from 14.7 → 22.5 s
+(pack_3) and 37.3 → 77.4 s (CropAndKettle). The browser spreads the oxipng
+work over its worker pool.
+
+Browser check (production build, `vite preview`, resourcepack-66b2dcc, max on):
+conversion finished in 16 s on the worker pools, 735 textures recompressed,
+download 965,575 B (matches Node; the 17 B difference is the manifest
+timestamp), no console errors.
+
+The levers that were measured and the choice (pack_3, PNG bytes as they land in the zip):
+
+| Variant | PNG bytes in zip | Single-thread time | Verdict |
+|---|---:|---:|---|
+| default (no max) | 510,985 | – | |
+| max today: oxipng L4, files ≥ 4 KB | 483,730 | 12.5 s | |
+| oxipng L4, all files | 467,411 (−3.4%) | 17.9 s | **adopted** (browser pool parallelises it) |
+| oxipng L6, all files | 467,134 (−3.4%) | 28.1 s | dropped: −0.06% more for +57% time |
+| oxipng L4 + zopfli IDAT | 464,688 (−3.9%) | 46.5 s | dropped for the web: zopfli's wasm does not run in the browser |
+
+| Text entries (JSON/lang) | pack_3 | CropAndKettle | packitriedtoconvert |
+|---|---:|---:|---:|
+| fflate level 9 | 479,899 | 340,029 | 3,183,621 |
+| pako level 9 (zlib) | 462,416 (−3.6%) | 333,741 (−1.9%) | 3,036,522 (−4.6%) |
+| time fflate → pako | 135 → 278 ms | 53 → 156 ms | 525 → 1,550 ms |
+
+pako adopted for max mode. Zopfli on text entries goes further (−11.4% on
+packitriedtoconvert) but takes 333 s and only runs in Node, so not adopted.
+
+## Lossless verification
+
+`src/verify/lossless.ts` compares an `optimizePack: false` build with an
+optimized build of the same input at the same `buildTime`:
+
+- PNGs: decoded pixels equal, compared at **16 bits per channel** with a
+  decoder that is not the converter's (UPNG inflate/unfilter + colour expansion
+  written from the spec; matches Pillow on 9/9 edge-case PNGs: colour keys,
+  1-bit, grey+alpha, partial palette tRNS, Adam7);
+- JSON: equal after sorting keys and replacing every texture path with the
+  identity of the pixels it resolves to (so a merge that redirects to an
+  identical texture is equal, a redirect to a different or missing one is not);
+- everything else byte-identical;
+- a file may only disappear if nothing could load it (unreferenced texture
+  outside Bedrock's path-loaded roots, unreferenced sound, or a duplicate whose
+  pixels survive); no file may appear.
+
+It runs in CI (`test/losslessVerify.test.ts`, part of `pnpm test`) on a
+fixture pack and on 25 random packs per run, and has mutation tests showing it
+flags a changed pixel, a 16→8-bit quantisation, a reference redirected to the
+wrong texture, a deleted path-loaded texture, changed bytes and extra files.
+
+On the six real packs, default and max mode: **0 issues, all reproducible.**
+
+| Pack | Reference → optimized | Duplicates merged | Dead textures / sounds removed |
+|---|---:|---:|---:|
+| CropAndKettle | 7,551,845 → 7,487,204 | 21 | 0 / 0 |
+| pack_3 | 1,343,457 → 1,212,362 | 11 | 0 / 0 |
+| packitriedtoconvert | 53,892,583 → 52,567,134 | 162 | 0 / 0 |
+| resourcepack-66b2dcc | 1,095,823 → 1,010,660 | 16 | 62 / 0 |
+| Stellarity | 4,598,248 → 4,382,347 | 60 | 6 / 8 |
+| UltimateRPG | 1,023,509 → 938,384 | 2 | 0 / 0 |
+
+## Reproducibility
+
+`buildTime` (Unix seconds) pins the manifest version and zip mtimes; the CLI
+reads `SOURCE_DATE_EPOCH`. Default stays "now", because a fresh manifest
+version is what makes Bedrock clients re-download a re-converted pack. The zip
+writer sorts entries, builds DOS time from UTC fields and writes no extra
+fields. Proven by: three builds of each real pack hash identically
+(`verify.mts`), CI tests for time-zone independence and insertion-order
+independence (`test/zipWrite.test.ts`), and the random-pack property test.
+
+## Bugs found, each with a test that failed before the fix
+
+| Bug | Evidence | Test |
+|---|---|---|
+| tRNS colour-key transparency ignored for greyscale/RGB PNGs: background pixels came out as an opaque block of the key colour | Differential test vs Pillow: 2 of 9 cases wrong. Real files: Stellarity `ender_koi.png` (159 of 256 pixels should be transparent), one in pack_6 | `losslessVerify.test.ts`: "converter PNG decoder" ×2, "colour-keyed source texture stays transparent" |
+| Optimizer re-encode dropped 16-bit precision (the 8-bit encode always won the size comparison) | 22 16-bit PNGs in one real pack; verifier flags `pixels` | fixture pipeline test + property test (fails with the fix disabled) |
+| Output not reproducible: wall-clock manifest version and mtimes, local-time DOS timestamps | No pack built byte-identically at HEAD; 3/6 varied in size | `zipWrite.test.ts` (time zone, insertion order), verifier reproducibility |
+| Tiny entries deflated larger than stored | 280 B of lang → 496 B in the zip | `zipWrite.test.ts` "deflates only entries that get smaller" |
+| Every atlas held in memory until the end of the 3D stage | 2.26 GB peak RSS | measured (767 MB after); output SHA unchanged |
+
+## Support matrix
+
+Filled from conversions of real packs and from decoder tests. It does **not**
+include loading packs in a Bedrock client: no client or Geyser server is
+available here, so client-side cells say "untested" rather than guess.
+
+| Input feature | Status | Evidence |
+|---|---|---|
+| Legacy packs (no/old `pack_format`, CMD overrides) | supported | resourcepack-66b2dcc, packitriedtoconvert convert, 0 errors |
+| `pack_format` 64–107 (1.21.x – 26.x), `items/*.json` model definitions | supported | pack_3 (64), UltimateRPG (70), CropAndKettle and Stellarity (88) convert, 0 errors |
+| **Overlays** (`pack.mcmeta` `overlays`, 1.20.2+) | **unsupported — overlay folders are ignored** | 8 of 16 surveyed packs use them; generated_4 has 12,267 overlay files (BetterModel models/textures, ItemsAdder item definitions), Stellarity 18, UltimateRPG 26 |
+| PNG colour types 0/2/3/4/6, depths 1–16, tRNS, Adam7 | supported (colour keys fixed here) | matches Pillow 9/9 |
+| 16-bit PNGs | kept bit-exact by the optimizer (fixed here) | verifier |
+| Protected zips (fake sizes) | supported | packitriedtoconvert |
+
+| Output (Bedrock client) | Status | Evidence |
+|---|---|---|
+| Zip methods | store + deflate only | Deflate was already used for every JSON entry, which the client reads; Python and Info-ZIP validate the new writer |
+| Large packs | ≤ 65,535 entries and ≤ 4 GB (no ZIP64); the writer throws a clear error beyond that | largest real output: 15,122 entries, 53 MB |
+| Non-ASCII entry names | UTF-8 flag set, as fflate did | – |
+| Load on a real client / Geyser, per version | **untested** | needs a client; see decisions |
+
+## Measured, not adopted (no number moved, or not mine to decide)
+
+- **OGG metadata strip:** comment headers are ≤ 0.11% of OGG bytes
+  (Stellarity 3,512 of 3.17 MB; CropAndKettle 0). Dropped.
+- **oxipng level 6 vs 4** (shown above). Dropped.
+
+## Decisions for you
+
+Each needs a product call; the trade-offs are measured.
+
+1. **Overlays.** Applying them means choosing which Java client version the
+   conversion mimics (overlays apply only inside their `formats` range). The
+   newest version is the obvious candidate. On generated_4 that brings in ~12k
+   BetterModel/ItemsAdder files the conversion currently never sees.
+2. **Indexed PNG deflate level 9 → 8** (default path): deflate time −37%
+   (−7.4 s single-thread on packitriedtoconvert), output +0.024%.
+3. **pako for zip text entries by default**, not only in max mode: −1.9 … −4.6%
+   of text bytes, +0.1 … +1 s per build.
+4. **pako for the PNG encoder's IDAT** by default: −1.2 … −2.7% PNG bytes,
+   1.6–2.6× the deflate time (+45 s single-thread on packitriedtoconvert,
+   spread over the pool in the browser).
+5. **Zopfli for zip text entries in the Node CLI/API's max mode:** −11.4%
+   text bytes on packitriedtoconvert, 333 s.
+6. **Reproducible by default:** derive the manifest version from a content hash
+   instead of the clock. Re-converting unchanged content would then *not* force
+   a client re-download; whether Bedrock accepts a non-increasing version was
+   not testable here.
+7. **Client testing:** a headless Bedrock client isn't available to me; one
+   in-game load of a max-compression pack by a tester would close the last
+   untested cell.

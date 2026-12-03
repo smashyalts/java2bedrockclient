@@ -71,6 +71,11 @@ function* chunkByPixels(ctx: ConversionContext, paths: string[]): Generator<stri
   if (batch.length > 0) yield batch;
 }
 
+/** Bits per sample from the IHDR; 0 when the header is unreadable. */
+function pngBitDepth(bytes: Uint8Array): number {
+  return bytes.length >= 25 ? bytes[24]! : 0;
+}
+
 /** width*height straight from the IHDR, or a nominal size when unreadable. */
 function pngPixelCount(bytes: Uint8Array | undefined): number {
   if (bytes === undefined || bytes.length < 24) return 16 * 16;
@@ -153,10 +158,11 @@ export const optimizeStage: PipelineStage = {
     // pool when injected (expensive: filter search + deflate). Chunked so at
     // most CHUNK decoded RGBA images are resident at once — unbounded decode
     // would blow browser memory on a texture-heavy pack.
-    // Losslessness caveat: decodePng quantizes >8-bit channels to 8-bit, so for
-    // the rare 16-bit source PNG the re-encode is visually lossless (Bedrock
-    // samples textures at 8-bit) but not bit-identical. 8-bit sources — the
-    // overwhelming majority — round-trip exactly.
+    // 16-bit sources are left alone: decodePng quantizes them to 8 bits, and
+    // the smaller 8-bit encode always won the size comparison, so the pass was
+    // silently dropping their low bytes. Real packs ship these (one test pack
+    // had 22), and whether the client throws that precision away is the
+    // client's business, not the optimizer's.
     let reencoded = 0;
     // Only textures copied verbatim from the Java pack are worth re-encoding.
     // Everything this pipeline generated already came out of encodePng, so
@@ -171,6 +177,7 @@ export const optimizeStage: PipelineStage = {
       const decoded: { path: string; origLen: number; image: RgbaImage }[] = [];
       for (const path of batch) {
         const bytes = ctx.bedrock.read(path)!;
+        if (pngBitDepth(bytes) > 8) continue;
         try {
           decoded.push({ path, origLen: bytes.length, image: decodePng(bytes) });
         } catch {
@@ -207,14 +214,18 @@ export const optimizeStage: PipelineStage = {
     // --- 4. Opt-in zopfli recompression of larger PNGs (maxCompression). ---
     // Off by default: zopfli's single-threaded wasm is ~0.7s per file, so a
     // big pack costs minutes for ~12% off large textures (a few % of the whole
-    // pack). Gated to files above a floor so the time is spent where the
-    // absolute savings actually are (atlases / HD / flipbook frames).
+    // pack). The in-process fallback is gated to files above a floor so its
+    // time goes where the absolute savings are (atlases / HD / flipbook
+    // frames). The injected pool (oxipng across every core) takes every PNG:
+    // packs are mostly small sprites, and on a real pack the files under the
+    // floor held a third of what oxipng could save (3.4% more off the PNGs).
     let zopflied = 0;
     if (ctx.options.maxCompression) {
+      const floor = ctx.options.recompressor !== undefined ? 0 : ZOPFLI_MIN_BYTES;
       const candidates: { path: string; bytes: Uint8Array }[] = [];
       for (const path of ctx.bedrock.list({ suffix: ".png" })) {
         const bytes = ctx.bedrock.read(path)!;
-        if (bytes.length >= ZOPFLI_MIN_BYTES) candidates.push({ path, bytes });
+        if (bytes.length >= floor) candidates.push({ path, bytes });
       }
       const apply = (i: number, smaller: Uint8Array | undefined): void => {
         if (smaller !== undefined) {
@@ -251,10 +262,10 @@ export const optimizeStage: PipelineStage = {
     const after = packSize(ctx);
     if (before > after) {
       const zopfliNote = !ctx.options.maxCompression
-        ? "max compression off (enable it for ~12% more off large textures)"
+        ? "max compression off (enable it for a further ~5–7% off the pack)"
         : zopflied === 0 && ctx.options.recompressor !== undefined
           ? "0 recompressed — this browser could not run the optimizer wasm; use the CLI/API for guaranteed max compression"
-          : `${zopflied} large texture(s) recompressed`;
+          : `${zopflied} texture(s) recompressed`;
       ctx.report.converted("optimize", "lossless pack optimization", [
         `${swept} unreferenced texture(s) removed, ${merged} duplicate texture(s) merged, ${reencoded} texture(s) re-encoded smaller, ${zopfliNote}, JSON minified — ${formatBytes(before - after)} saved (${before} → ${after} bytes uncompressed)`,
       ]);
