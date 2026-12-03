@@ -177,6 +177,9 @@ interface EncodeJob {
 /** Below this many deferred encodes, the pool round-trip isn't worth it; encode inline. */
 const ENCODE_POOL_THRESHOLD = 24;
 
+/** Queued RGBA pixels that trigger an encode flush (~128 MB of RGBA). */
+const ENCODE_FLUSH_PIXELS = 32 * 1024 * 1024;
+
 /**
  * Path budget for the model name (see {@link fitPathName}). Only the texture
  * paths pin it down — they're referenced by path from the attachable, so the
@@ -218,26 +221,39 @@ export const geometryStage: PipelineStage = {
     // Read sprites.json once instead of re-parsing it per model.
     const spritesJson = ctx.java.readJson<Record<string, string>>("sprites.json") ?? {};
 
+    // Flush whenever the queued RGBA passes a pixel budget instead of only at
+    // the end. Holding every atlas until one final flush kept all of them
+    // resident at once — 1.6 GB of RGBA on a large animated pack — while a
+    // batch of this size still gives the worker pool plenty to spread.
+    const encoder = ctx.options.pngEncoder;
+    let queuedPixels = 0;
+    const flush = async (): Promise<void> => {
+      const jobs = encodeJobs.splice(0);
+      queuedPixels = 0;
+      if (encoder !== undefined && jobs.length >= ENCODE_POOL_THRESHOLD) {
+        const pngs = await timeOpAsync("png.encode.pool", () => encoder.encode(jobs.map((j) => j.image)));
+        jobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
+      } else {
+        for (const j of jobs) ctx.bedrock.write(j.path, encodePng(j.image));
+      }
+    };
+
     let done = 0;
     for (const [modelId, group] of byModel) {
       done++;
       ctx.progress("items-3d", done, byModel.size);
+      const queuedBefore = encodeJobs.length;
       try {
         convertModel(ctx, modelId, group, atlasCache, encodeJobs, textureCache, spritesJson);
       } catch (err) {
         ctx.report.error("items-3d", modelId, err instanceof Error ? err.message : String(err));
       }
+      for (let i = queuedBefore; i < encodeJobs.length; i++) {
+        queuedPixels += encodeJobs[i]!.image.width * encodeJobs[i]!.image.height;
+      }
+      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
     }
-
-    const encoder = ctx.options.pngEncoder;
-    if (encoder !== undefined && encodeJobs.length >= ENCODE_POOL_THRESHOLD) {
-      const pngs = await timeOpAsync("png.encode.pool", () =>
-        encoder.encode(encodeJobs.map((j) => j.image)),
-      );
-      encodeJobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
-    } else {
-      for (const j of encodeJobs) ctx.bedrock.write(j.path, encodePng(j.image));
-    }
+    await flush();
   },
 };
 

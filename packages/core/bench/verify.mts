@@ -1,0 +1,43 @@
+// Lossless + reproducibility check on a real pack.
+// Converts with the optimizer off (reference) and on, at a pinned build time,
+// verifies the optimized pack loses nothing, and converts once more to check
+// the bytes are reproducible. Exit code 1 on any failure.
+// Usage: node <flags> verify.mts <pack.zip> [--max]
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { convertPack } from "../src/index.js";
+import { createOxipngRecompressor } from "./oxipngRecompressor.ts";
+import { verifyLosslessPacks } from "../src/verify/lossless.js";
+
+const args = process.argv.slice(2);
+const input = args.find((a) => !a.startsWith("--"))!;
+const bytes = new Uint8Array(fs.readFileSync(input));
+const packName = path.basename(input).replace(/\.(zip|mcpack|tar\.gz|tgz)$/i, "");
+const buildTime = 1_700_000_000;
+const maxCompression = args.includes("--max") || args.includes("--oxipng");
+const recompressor = args.includes("--oxipng") ? await createOxipngRecompressor() : undefined;
+
+const ref = await convertPack(bytes, { packName, optimizePack: false, buildTime });
+const opt = await convertPack(bytes, { packName, optimizePack: true, maxCompression, recompressor, buildTime });
+const again = await convertPack(bytes, { packName, optimizePack: true, maxCompression, recompressor, buildTime });
+const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
+
+const report = verifyLosslessPacks(ref.mcpack, opt.mcpack);
+const reproducible = sha(opt.mcpack) === sha(again.mcpack);
+const byKind: Record<string, number> = {};
+for (const i of report.issues) byKind[i.kind] = (byKind[i.kind] ?? 0) + 1;
+console.log(
+  JSON.stringify({
+    pack: packName,
+    lossless: report.ok,
+    reproducible,
+    sha256: sha(opt.mcpack),
+    referenceBytes: ref.mcpack.length,
+    optimizedBytes: opt.mcpack.length,
+    stats: report.stats,
+    issuesByKind: byKind,
+    sampleIssues: report.issues.slice(0, 8),
+  }),
+);
+process.exitCode = report.ok && reproducible ? 0 : 1;

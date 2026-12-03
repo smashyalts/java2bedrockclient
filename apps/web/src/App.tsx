@@ -228,8 +228,8 @@ export function App() {
                   checked={maxCompression}
                   onChange={(e) => setMaxCompression(e.target.checked)}
                 />
-                Maximum compression — losslessly recompress large textures (oxipng) for ~12% more off
-                them. Runs in a background thread; adds a minute or two on big packs.
+                Maximum compression — losslessly recompress every texture (oxipng) and squeeze the
+                zip harder; ~5–7% smaller packs. Runs in background threads; adds a minute or two on big packs.
               </label>
             )}
             {optimizePack && maxCompression && (

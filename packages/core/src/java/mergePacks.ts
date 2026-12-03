@@ -1,6 +1,6 @@
 import { VirtualFs } from "../io/vfs.js";
 import { readZipDetailed } from "../io/zip.js";
-import { parseStrictJson } from "./json.js";
+import { parseLenientJson, parseStrictJson } from "./json.js";
 import { asRecord } from "./configShared.js";
 import { findPackRoot } from "./javaPack.js";
 
@@ -65,6 +65,129 @@ export interface MergeResult {
   mergedFiles: MergedFile[];
   /** Per-pack file counts, in priority order. */
   packs: { name: string; files: number }[];
+  /** Overlay resolution, for each pack that declares overlays. */
+  overlays: ({ pack: string } & OverlayResult)[];
+}
+
+export interface OverlayResult {
+  /** The Java pack format overlays were resolved for. */
+  target: number | undefined;
+  /** Overlays applied, in the order applied, with the asset files each supplied. */
+  applied: { directory: string; files: number }[];
+  /** Overlays for other versions, left out. */
+  skipped: string[];
+}
+
+/**
+ * Resolve a pack's overlays (pack.mcmeta `overlays.entries`, 1.20.2+) into its
+ * base tree, the way a Java client of one particular version would.
+ *
+ * Overlays are sub-packs in folders at the pack root, each declaring the pack
+ * formats it applies to. Packs ship them for exactly the content that differs
+ * between versions — item definitions, models, atlases, equipment — and some
+ * put whole feature sets there (one real pack had 12,000 BetterModel files
+ * only in overlays). The converter used to read `assets/` alone, so all of that
+ * was invisible.
+ *
+ * The version mimicked is the newest one the pack itself targets: the highest
+ * of its `pack_format`, its `min_format`, and every overlay's lower bound. That
+ * is the client the author last built for, and Geyser servers run current Java.
+ * Matching overlays apply in list order, later ones winning. Additive files
+ * (lang, sounds.json, atlases, fonts) merge with the base copy, overlay first,
+ * because the client stacks those across layers instead of replacing them.
+ * Every declared overlay folder is removed afterwards, so stale versions never
+ * reach the converter or show up as merge conflicts.
+ */
+export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
+  const none: OverlayResult = { target: undefined, applied: [], skipped: [] };
+  const meta = asRecord(parseLenientJson(vfs.readText(root + "pack.mcmeta") ?? ""));
+  const entries = asRecord(meta?.["overlays"])?.["entries"];
+  if (!Array.isArray(entries)) return none;
+
+  const overlays: { directory: string; min?: number; max?: number }[] = [];
+  for (const raw of entries) {
+    const entry = asRecord(raw);
+    const directory = entry?.["directory"];
+    if (entry === undefined || typeof directory !== "string") continue;
+    // The spec allows [a-z0-9_.-]; anything else (or the base folders
+    // themselves) is not an overlay this can safely move.
+    if (!/^[a-z0-9_.-]+$/.test(directory) || directory === "assets" || directory === "data") continue;
+    const range = overlayRange(entry);
+    if (range !== undefined) overlays.push({ directory, ...range });
+  }
+  if (overlays.length === 0) return none;
+
+  const pack = asRecord(meta?.["pack"]) ?? {};
+  const candidates = [formatMajor(pack["pack_format"]), formatMajor(pack["min_format"]), ...overlays.map((o) => o.min)];
+  const known = candidates.filter((n): n is number => n !== undefined);
+  const target = known.length > 0 ? Math.max(...known) : undefined;
+
+  const result: OverlayResult = { target, applied: [], skipped: [] };
+  const encoder = new TextEncoder();
+  for (const overlay of overlays) {
+    const prefix = root + overlay.directory + "/";
+    const files = vfs.list({ prefix });
+    const applies =
+      target !== undefined &&
+      (overlay.min === undefined || overlay.min <= target) &&
+      (overlay.max === undefined || target <= overlay.max);
+    if (applies) {
+      let count = 0;
+      for (const path of files) {
+        const rel = path.slice(prefix.length);
+        // pack.mcmeta and pack.png inside an overlay are ignored by the
+        // client; data/ is a datapack's business, not the resource pack's.
+        if (!rel.startsWith("assets/")) continue;
+        const bytes = vfs.read(path)!;
+        const dest = root + rel;
+        const base = isAdditive(rel) ? vfs.readText(dest) : undefined;
+        const baseDoc = base !== undefined ? parseStrictJson(base) : undefined;
+        const topDoc = baseDoc !== undefined ? parseStrictJson(vfs.readText(path) ?? "") : undefined;
+        if (baseDoc !== undefined && topDoc !== undefined) {
+          vfs.write(dest, encoder.encode(JSON.stringify(mergeAdditive(rel, [topDoc, baseDoc], []))));
+        } else {
+          vfs.write(dest, bytes);
+        }
+        count++;
+      }
+      result.applied.push({ directory: overlay.directory, files: count });
+    } else {
+      result.skipped.push(overlay.directory);
+    }
+    for (const path of files) vfs.delete(path);
+  }
+  return result;
+}
+
+/**
+ * An overlay's format range. Newer packs say `min_format`/`max_format` (an int,
+ * or `[major, minor]`); older ones say `formats` (an int, `[min, max]`, or
+ * `{min_inclusive, max_inclusive}`); many say both. Only majors matter here.
+ */
+function overlayRange(entry: Record<string, unknown>): { min?: number; max?: number } | undefined {
+  let min = formatMajor(entry["min_format"]);
+  let max = formatMajor(entry["max_format"]);
+  const formats = entry["formats"];
+  if (typeof formats === "number") {
+    min ??= formatMajor(formats);
+    max ??= formatMajor(formats);
+  } else if (Array.isArray(formats) && formats.length > 0) {
+    min ??= formatMajor(formats[0]);
+    max ??= formatMajor(formats[formats.length - 1]);
+  } else {
+    const range = asRecord(formats);
+    if (range !== undefined) {
+      min ??= formatMajor(range["min_inclusive"]);
+      max ??= formatMajor(range["max_inclusive"]);
+    }
+  }
+  return min === undefined && max === undefined ? undefined : { min, max };
+}
+
+/** Major pack format from an int or a `[major, minor]` pair. */
+function formatMajor(raw: unknown): number | undefined {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : undefined;
 }
 
 /** One pack's contribution to an additive path. */
@@ -93,6 +216,7 @@ export function mergeJavaPacks(inputs: MergeInput[]): MergeResult {
     conflicts: [],
     mergedFiles: [],
     packs: [],
+    overlays: [],
   };
 
   const opened: { name: string; vfs: VirtualFs; root: string }[] = [];
@@ -102,7 +226,14 @@ export function mergeJavaPacks(inputs: MergeInput[]): MergeResult {
       for (const entry of read.failed) {
         result.unreadable.push({ pack: input.name, name: entry.name, reason: entry.reason });
       }
-      opened.push({ name: input.name, vfs: read.vfs, root: findPackRoot(read.vfs) });
+      const root = findPackRoot(read.vfs);
+      // Overlays belong to their own pack's base, so they are resolved here,
+      // before the pack competes with the others for paths.
+      const overlays = applyOverlays(read.vfs, root);
+      if (overlays.applied.length > 0 || overlays.skipped.length > 0) {
+        result.overlays.push({ pack: input.name, ...overlays });
+      }
+      opened.push({ name: input.name, vfs: read.vfs, root });
       result.packs.push({ name: input.name, files: read.vfs.list().length });
     } catch (error) {
       result.failedPacks.push(input.name);

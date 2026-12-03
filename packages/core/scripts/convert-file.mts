@@ -43,7 +43,11 @@ if (configZipPaths.length > 0) {
 }
 
 const packName = path.basename(input).replace(/\.(zip|mcpack)$/i, "");
-const result = await convertPack(bytes, { packName, baseItemHints, displayNameHints, equippableHints, cmdItemKeys, colorHints, backpackItems, furnitureItems });
+// SOURCE_DATE_EPOCH (reproducible-builds.org) pins the manifest version and
+// zip timestamps, so the same input converts to the same bytes.
+const epoch = process.env.SOURCE_DATE_EPOCH;
+const buildTime = epoch !== undefined && /^\d+$/.test(epoch) ? Number(epoch) : undefined;
+const result = await convertPack(bytes, { packName, baseItemHints, displayNameHints, equippableHints, cmdItemKeys, colorHints, backpackItems, furnitureItems, buildTime });
 fs.mkdirSync(outdir, { recursive: true });
 fs.writeFileSync(path.join(outdir, packName + ".mcpack"), result.mcpack);
 if (result.geyserMappings) {

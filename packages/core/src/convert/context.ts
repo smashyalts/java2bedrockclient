@@ -104,6 +104,13 @@ export interface ConvertOptions {
    * (Base-item/name hints are parsed separately via parseOraxenConfigZips.)
    */
   pluginConfigZips?: Uint8Array[];
+  /**
+   * Build time in Unix seconds. Sets the manifest version (which Bedrock uses
+   * to decide whether to re-download the pack) and every zip entry's mtime.
+   * Defaults to now, so each conversion gets a fresh version. Pin it — the CLI
+   * reads SOURCE_DATE_EPOCH — and the same input converts to the same bytes.
+   */
+  buildTime?: number;
 }
 
 /** A batch RGBA→PNG encoder; implemented in the web app as a worker pool. */

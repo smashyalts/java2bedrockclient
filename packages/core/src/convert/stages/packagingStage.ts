@@ -12,7 +12,7 @@ export const packagingStage: PipelineStage = {
 
     ctx.bedrock.writeJson(
       "manifest.json",
-      buildManifest({ name: ctx.options.packName, description }),
+      buildManifest({ name: ctx.options.packName, description, buildTime: ctx.options.buildTime }),
       !ctx.options.optimizePack,
     );
 

@@ -1,0 +1,581 @@
+[
+  {
+    "pack": "CropAndKettle-v1.3.12-Resource-Pack",
+    "inputBytes": 7725032,
+    "mcpackBytes": 7487204,
+    "files": 1791,
+    "medianMs": 3965,
+    "minMs": 3744,
+    "maxMs": 4122,
+    "medianRssMB": 257,
+    "identicalAcrossRuns": true,
+    "sizeStableAcrossRuns": true,
+    "byType": {
+      "json": {
+        "files": 465,
+        "raw": 1082266,
+        "zipped": 216766
+      },
+      "png": {
+        "files": 1253,
+        "raw": 2002744,
+        "zipped": 1879833
+      },
+      "ogg": {
+        "files": 61,
+        "raw": 4968068,
+        "zipped": 4925308
+      },
+      "lang": {
+        "files": 12,
+        "raw": 356906,
+        "zipped": 123263
+      }
+    },
+    "stages": {
+      "textures": 1,
+      "entity-composites": 0,
+      "items": 126,
+      "bow-pull": 0,
+      "items-3d": 1067,
+      "armor": 1,
+      "blocks": 0,
+      "flipbooks": 1,
+      "sounds": 2,
+      "lang": 17,
+      "fonts": 1768,
+      "paintings": 0,
+      "packaging": 2,
+      "optimize": 66,
+      "zip.write": 505
+    },
+    "ops": [
+      {
+        "category": "png.encode.rgba",
+        "count": 5,
+        "totalMs": 1597
+      },
+      {
+        "category": "png.encode.indexed",
+        "count": 1274,
+        "totalMs": 853
+      },
+      {
+        "category": "atlas.hash",
+        "count": 1417,
+        "totalMs": 111
+      },
+      {
+        "category": "png.decode",
+        "count": 763,
+        "totalMs": 103
+      },
+      {
+        "category": "atlas.build",
+        "count": 1417,
+        "totalMs": 52
+      },
+      {
+        "category": "icon.render",
+        "count": 144,
+        "totalMs": 52
+      },
+      {
+        "category": "geometry.build",
+        "count": 144,
+        "totalMs": 5
+      },
+      {
+        "category": "json.write",
+        "count": 144,
+        "totalMs": 4
+      },
+      {
+        "category": "png.encode.gray",
+        "count": 1274,
+        "totalMs": 1
+      }
+    ],
+    "summary": {
+      "converted": 536,
+      "approximated": 540,
+      "skipped": 41,
+      "error": 0
+    }
+  },
+  {
+    "pack": "pack_3",
+    "inputBytes": 1224692,
+    "mcpackBytes": 1212362,
+    "files": 1056,
+    "medianMs": 1368,
+    "minMs": 1291,
+    "maxMs": 1437,
+    "medianRssMB": 262,
+    "identicalAcrossRuns": true,
+    "sizeStableAcrossRuns": true,
+    "byType": {
+      "json": {
+        "files": 800,
+        "raw": 2001638,
+        "zipped": 479899
+      },
+      "png": {
+        "files": 256,
+        "raw": 543085,
+        "zipped": 510985
+      }
+    },
+    "stages": {
+      "textures": 0,
+      "entity-composites": 0,
+      "items": 137,
+      "bow-pull": 0,
+      "items-3d": 456,
+      "armor": 1,
+      "blocks": 0,
+      "flipbooks": 0,
+      "sounds": 1,
+      "lang": 0,
+      "fonts": 380,
+      "paintings": 0,
+      "packaging": 1,
+      "optimize": 105,
+      "zip.write": 187
+    },
+    "ops": [
+      {
+        "category": "png.encode.rgba",
+        "count": 4,
+        "totalMs": 424
+      },
+      {
+        "category": "png.encode.indexed",
+        "count": 267,
+        "totalMs": 178
+      },
+      {
+        "category": "icon.render",
+        "count": 199,
+        "totalMs": 82
+      },
+      {
+        "category": "png.decode",
+        "count": 161,
+        "totalMs": 79
+      },
+      {
+        "category": "atlas.hash",
+        "count": 201,
+        "totalMs": 44
+      },
+      {
+        "category": "atlas.build",
+        "count": 201,
+        "totalMs": 13
+      },
+      {
+        "category": "geometry.build",
+        "count": 199,
+        "totalMs": 8
+      },
+      {
+        "category": "json.write",
+        "count": 199,
+        "totalMs": 7
+      },
+      {
+        "category": "png.encode.gray",
+        "count": 267,
+        "totalMs": 0
+      }
+    ],
+    "summary": {
+      "converted": 201,
+      "approximated": 259,
+      "skipped": 13,
+      "error": 0
+    }
+  },
+  {
+    "pack": "packitriedtoconvert",
+    "inputBytes": 6846546,
+    "mcpackBytes": 52567134,
+    "files": 15122,
+    "medianMs": 57329,
+    "minMs": 55841,
+    "maxMs": 57433,
+    "medianRssMB": 786,
+    "identicalAcrossRuns": true,
+    "sizeStableAcrossRuns": true,
+    "byType": {
+      "json": {
+        "files": 2875,
+        "raw": 20287925,
+        "zipped": 3183375
+      },
+      "png": {
+        "files": 12120,
+        "raw": 46808858,
+        "zipped": 46474606
+      },
+      "ogg": {
+        "files": 1,
+        "raw": 2525,
+        "zipped": 2049
+      },
+      "lang": {
+        "files": 126,
+        "raw": 280,
+        "zipped": 246
+      }
+    },
+    "stages": {
+      "textures": 2,
+      "entity-composites": 0,
+      "items": 672,
+      "bow-pull": 752,
+      "items-3d": 47975,
+      "armor": 187,
+      "blocks": 7,
+      "flipbooks": 2,
+      "sounds": 2,
+      "lang": 2,
+      "fonts": 479,
+      "paintings": 1,
+      "packaging": 5,
+      "optimize": 1091,
+      "zip.write": 4207
+    },
+    "ops": [
+      {
+        "category": "png.encode.indexed",
+        "count": 12282,
+        "totalMs": 36124
+      },
+      {
+        "category": "atlas.hash",
+        "count": 15971,
+        "totalMs": 3976
+      },
+      {
+        "category": "png.encode.rgba",
+        "count": 117,
+        "totalMs": 2743
+      },
+      {
+        "category": "atlas.build",
+        "count": 16071,
+        "totalMs": 1288
+      },
+      {
+        "category": "png.decode",
+        "count": 972,
+        "totalMs": 582
+      },
+      {
+        "category": "icon.render",
+        "count": 676,
+        "totalMs": 554
+      },
+      {
+        "category": "json.write",
+        "count": 651,
+        "totalMs": 113
+      },
+      {
+        "category": "geometry.build",
+        "count": 651,
+        "totalMs": 83
+      },
+      {
+        "category": "png.encode.gray",
+        "count": 12282,
+        "totalMs": 11
+      }
+    ],
+    "summary": {
+      "converted": 1139,
+      "approximated": 843,
+      "skipped": 94,
+      "error": 0
+    }
+  },
+  {
+    "pack": "resourcepack-66b2dcc",
+    "inputBytes": 1925441,
+    "mcpackBytes": 1010660,
+    "files": 1229,
+    "medianMs": 2264,
+    "minMs": 1983,
+    "maxMs": 2293,
+    "medianRssMB": 227,
+    "identicalAcrossRuns": true,
+    "sizeStableAcrossRuns": true,
+    "byType": {
+      "json": {
+        "files": 434,
+        "raw": 700646,
+        "zipped": 173506
+      },
+      "png": {
+        "files": 781,
+        "raw": 433170,
+        "zipped": 351558
+      },
+      "ogg": {
+        "files": 8,
+        "raw": 236925,
+        "zipped": 225522
+      },
+      "lang": {
+        "files": 6,
+        "raw": 5736,
+        "zipped": 1956
+      }
+    },
+    "stages": {
+      "textures": 4,
+      "entity-composites": 0,
+      "items": 165,
+      "bow-pull": 53,
+      "items-3d": 101,
+      "armor": 98,
+      "blocks": 0,
+      "flipbooks": 1,
+      "sounds": 1,
+      "lang": 1,
+      "fonts": 1068,
+      "paintings": 0,
+      "packaging": 2,
+      "optimize": 46,
+      "zip.write": 161
+    },
+    "ops": [
+      {
+        "category": "png.encode.rgba",
+        "count": 2,
+        "totalMs": 780
+      },
+      {
+        "category": "png.encode.indexed",
+        "count": 859,
+        "totalMs": 256
+      },
+      {
+        "category": "png.decode",
+        "count": 852,
+        "totalMs": 233
+      },
+      {
+        "category": "icon.render",
+        "count": 57,
+        "totalMs": 26
+      },
+      {
+        "category": "geometry.build",
+        "count": 57,
+        "totalMs": 3
+      },
+      {
+        "category": "atlas.hash",
+        "count": 79,
+        "totalMs": 2
+      },
+      {
+        "category": "json.write",
+        "count": 57,
+        "totalMs": 2
+      },
+      {
+        "category": "png.encode.gray",
+        "count": 859,
+        "totalMs": 1
+      },
+      {
+        "category": "atlas.build",
+        "count": 79,
+        "totalMs": 1
+      }
+    ],
+    "summary": {
+      "converted": 696,
+      "approximated": 572,
+      "skipped": 388,
+      "error": 0
+    }
+  },
+  {
+    "pack": "Stellarity-5.5.5-RP",
+    "inputBytes": 5258402,
+    "mcpackBytes": 4382347,
+    "files": 1147,
+    "medianMs": 1380,
+    "minMs": 1321,
+    "maxMs": 1539,
+    "medianRssMB": 245,
+    "identicalAcrossRuns": true,
+    "sizeStableAcrossRuns": true,
+    "byType": {
+      "json": {
+        "files": 289,
+        "raw": 550539,
+        "zipped": 118041
+      },
+      "png": {
+        "files": 705,
+        "raw": 709968,
+        "zipped": 679019
+      },
+      "ogg": {
+        "files": 138,
+        "raw": 3009752,
+        "zipped": 2912911
+      },
+      "lang": {
+        "files": 15,
+        "raw": 1453523,
+        "zipped": 432356
+      }
+    },
+    "stages": {
+      "textures": 9,
+      "entity-composites": 7,
+      "items": 103,
+      "bow-pull": 7,
+      "items-3d": 346,
+      "armor": 15,
+      "blocks": 0,
+      "flipbooks": 1,
+      "sounds": 1,
+      "lang": 82,
+      "fonts": 40,
+      "paintings": 0,
+      "packaging": 1,
+      "optimize": 220,
+      "zip.write": 299
+    },
+    "ops": [
+      {
+        "category": "png.encode.rgba",
+        "count": 31,
+        "totalMs": 248
+      },
+      {
+        "category": "png.encode.indexed",
+        "count": 771,
+        "totalMs": 194
+      },
+      {
+        "category": "png.decode",
+        "count": 245,
+        "totalMs": 93
+      },
+      {
+        "category": "icon.render",
+        "count": 62,
+        "totalMs": 22
+      },
+      {
+        "category": "atlas.hash",
+        "count": 730,
+        "totalMs": 5
+      },
+      {
+        "category": "atlas.build",
+        "count": 730,
+        "totalMs": 4
+      },
+      {
+        "category": "geometry.build",
+        "count": 62,
+        "totalMs": 3
+      },
+      {
+        "category": "json.write",
+        "count": 62,
+        "totalMs": 2
+      },
+      {
+        "category": "png.encode.gray",
+        "count": 771,
+        "totalMs": 1
+      }
+    ],
+    "summary": {
+      "converted": 437,
+      "approximated": 536,
+      "skipped": 448,
+      "error": 0
+    }
+  },
+  {
+    "pack": "UltimateRPGSurvivalTexturepack-1.21.4+",
+    "inputBytes": 3143702,
+    "mcpackBytes": 938384,
+    "files": 2122,
+    "medianMs": 2783,
+    "minMs": 2587,
+    "maxMs": 2824,
+    "medianRssMB": 270,
+    "identicalAcrossRuns": true,
+    "sizeStableAcrossRuns": true,
+    "byType": {
+      "png": {
+        "files": 2120,
+        "raw": 598642,
+        "zipped": 521370
+      },
+      "json": {
+        "files": 2,
+        "raw": 117957,
+        "zipped": 10754
+      }
+    },
+    "stages": {
+      "textures": 162,
+      "entity-composites": 0,
+      "items": 265,
+      "bow-pull": 0,
+      "items-3d": 0,
+      "armor": 1,
+      "blocks": 0,
+      "flipbooks": 0,
+      "sounds": 0,
+      "lang": 0,
+      "fonts": 1683,
+      "paintings": 0,
+      "packaging": 4,
+      "optimize": 194,
+      "zip.write": 214
+    },
+    "ops": [
+      {
+        "category": "png.encode.rgba",
+        "count": 5,
+        "totalMs": 1125
+      },
+      {
+        "category": "png.encode.indexed",
+        "count": 2122,
+        "totalMs": 519
+      },
+      {
+        "category": "png.decode",
+        "count": 3324,
+        "totalMs": 365
+      },
+      {
+        "category": "png.encode.gray",
+        "count": 2122,
+        "totalMs": 26
+      }
+    ],
+    "summary": {
+      "converted": 1066,
+      "approximated": 1139,
+      "skipped": 45,
+      "error": 0
+    }
+  }
+]

@@ -151,6 +151,7 @@ export async function convertPack(
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,
+    buildTime: options?.buildTime ?? Math.floor(Date.now() / 1000),
   };
 
   const timings = new Timings();
@@ -233,6 +234,22 @@ export async function convertPack(
     }
   }
 
+  // Overlays: say which version's content was used, so a texture that differs
+  // from what an older Java client shows is explained, not a mystery.
+  for (const o of merge.overlays) {
+    const where = merge.packs.length > 1 ? `${o.pack}: ` : "";
+    for (const applied of o.applied) {
+      ctx.report.converted("overlays", `${where}${applied.directory}`, [
+        `${applied.files} asset file(s) applied over the base pack (Java pack format ${o.target})`,
+      ]);
+    }
+    if (o.skipped.length > 0) {
+      ctx.report.converted("overlays", `${where}${o.skipped.length} overlay(s) for other versions`, [
+        `not applied — the pack's newest target is format ${o.target ?? "unknown"}: ${o.skipped.join(", ")}`,
+      ]);
+    }
+  }
+
   const now = (): number =>
     typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now();
   beginTimings(timings);
@@ -297,7 +314,7 @@ export async function convertPack(
   if (meResult.models.length > 0) {
     const meVfs = new VirtualFs();
     for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
-    modelEngineInput = writeZip(meVfs);
+    modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime });
     ctx.report.converted(
       "modelengine",
       `${meResult.models.length} ModelEngine model(s) from .bbmodel blueprints`,
@@ -312,7 +329,7 @@ export async function convertPack(
   const hasMappings = Object.keys(ctx.geyserMappings.items).length > 0;
   const hasBlocks = Object.keys(ctx.geyserBlocks).length > 0;
   const zipStart = now();
-  const mcpack = writeZip(ctx.bedrock);
+  const mcpack = writeZip(ctx.bedrock, { mtime: opts.buildTime, maxCompression: opts.maxCompression });
   timings.stage("zip.write", now() - zipStart);
   return {
     mcpack,
