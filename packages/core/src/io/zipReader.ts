@@ -81,12 +81,22 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
   for (let i = 0; i < totalEntries && ptr + 46 <= bytes.length; i++) {
     if (view.getUint32(ptr, true) !== CDIR_SIG) break;
     const method = view.getUint16(ptr + 10, true);
-    const compressedSize = view.getUint32(ptr + 20, true);
-    const uncompressedSize = view.getUint32(ptr + 24, true);
+    let compressedSize = view.getUint32(ptr + 20, true);
+    let uncompressedSize = view.getUint32(ptr + 24, true);
     const nameLength = view.getUint16(ptr + 28, true);
     const extraLength = view.getUint16(ptr + 30, true);
     const commentLength = view.getUint16(ptr + 32, true);
-    const localOffset = view.getUint32(ptr + 42, true) + shift;
+    let offset = view.getUint32(ptr + 42, true);
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || offset === 0xffffffff) {
+      // ZIP64: the ZIP64 extra field holds the real value of each field set to
+      // 0xFFFFFFFF, and only those, in this order (APPNOTE 4.5.3).
+      const extraStart = ptr + 46 + nameLength;
+      const wide = zip64Extra(view, extraStart, Math.min(extraStart + extraLength, bytes.length));
+      if (uncompressedSize === 0xffffffff && wide.length > 0) uncompressedSize = wide.shift()!;
+      if (compressedSize === 0xffffffff && wide.length > 0) compressedSize = wide.shift()!;
+      if (offset === 0xffffffff && wide.length > 0) offset = wide.shift()!;
+    }
+    const localOffset = offset + shift;
     const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLength));
     ptr += 46 + nameLength + extraLength + commentLength;
 
@@ -145,6 +155,21 @@ function extractEntry(
     return inflateSync(compressed);
   }
   throw new Error(`unsupported compression method ${method}`);
+}
+
+/** The 64-bit values in an entry's ZIP64 extra field (id 0x0001), or none. */
+function zip64Extra(view: DataView, start: number, end: number): number[] {
+  for (let p = start; p + 4 <= end; ) {
+    const id = view.getUint16(p, true);
+    const size = view.getUint16(p + 2, true);
+    if (id === 0x0001) {
+      const values: number[] = [];
+      for (let q = p + 4; q + 8 <= Math.min(p + 4 + size, end); q += 8) values.push(Number(view.getBigUint64(q, true)));
+      return values;
+    }
+    p += 4 + size;
+  }
+  return [];
 }
 
 /**

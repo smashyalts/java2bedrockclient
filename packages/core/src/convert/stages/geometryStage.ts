@@ -225,12 +225,19 @@ export const geometryStage: PipelineStage = {
     // the end. Holding every atlas until one final flush kept all of them
     // resident at once — 1.6 GB of RGBA on a large animated pack — while a
     // batch of this size still gives the worker pool plenty to spread.
+    // A batch that hit the budget always goes to the pool: a few large atlases
+    // can fill it with far fewer than ENCODE_POOL_THRESHOLD jobs. The threshold
+    // only spares a small pack from spawning the pool at all, so the final
+    // flush uses it unless the pool is already running.
     const encoder = ctx.options.pngEncoder;
     let queuedPixels = 0;
-    const flush = async (): Promise<void> => {
+    let pooled = false;
+    const flush = async (final: boolean): Promise<void> => {
       const jobs = encodeJobs.splice(0);
       queuedPixels = 0;
-      if (encoder !== undefined && jobs.length >= ENCODE_POOL_THRESHOLD) {
+      if (jobs.length === 0) return;
+      if (encoder !== undefined && (!final || pooled || jobs.length >= ENCODE_POOL_THRESHOLD)) {
+        pooled = true;
         const pngs = await timeOpAsync("png.encode.pool", () => encoder.encode(jobs.map((j) => j.image)));
         jobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
       } else {
@@ -251,9 +258,9 @@ export const geometryStage: PipelineStage = {
       for (let i = queuedBefore; i < encodeJobs.length; i++) {
         queuedPixels += encodeJobs[i]!.image.width * encodeJobs[i]!.image.height;
       }
-      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
+      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush(false);
     }
-    await flush();
+    await flush(true);
   },
 };
 
