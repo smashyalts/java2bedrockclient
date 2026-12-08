@@ -149,6 +149,13 @@ describe("lossless verifier on a real conversion", () => {
     const res = await convertPack(fixturePack(), { packName: "V", buildTime: 0 });
     const manifest = JSON.parse(readZip(res.mcpack).readText("manifest.json")!);
     expect(manifest.header.version).toEqual(timestampVersion(315532800)); // 1980-01-01, as the zip
+    // The version holds 32 bits of seconds; past 2106-02-07 it would wrap to 1970.
+    const late = await convertPack(fixturePack(), { packName: "V", buildTime: 5_000_000_000 });
+    expect(JSON.parse(readZip(late.mcpack).readText("manifest.json")!).header.version).toEqual([1, 65535, 65535]);
+  });
+
+  it("rejects a buildTime that is not a number", async () => {
+    await expect(convertPack(fixturePack(), { packName: "V", buildTime: Number.NaN })).rejects.toThrow(/buildTime/);
   });
 
   it("optimizer output is lossless and reproducible against the unoptimized reference", async () => {

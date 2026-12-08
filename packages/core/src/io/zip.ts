@@ -80,6 +80,11 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
         method = 8;
       }
     }
+    // Entry sizes stay 32-bit (only offsets get ZIP64 fields), so a bigger file
+    // would be written with a wrapped size and come back truncated.
+    if (data.length > 0xffffffff || body.length > 0xffffffff) {
+      throw new Error(`${path} is over 4 GB, too large for a zip entry`);
+    }
     // Bit 11: names are UTF-8. Only set when needed, as zipSync did.
     const flags = name.length !== path.length ? 0x0800 : 0;
     const crc = crc32(data);
@@ -176,6 +181,7 @@ export const DOS_TIME_MAX = 4354819198;
 
 /** DOS time and date fields for a Unix time, from its UTC fields. */
 function dosDateTime(seconds: number): { time: number; date: number } {
+  if (Number.isNaN(seconds)) throw new RangeError("zip mtime is not a number");
   // The year is 7 bits from 1980; outside that range it would wrap silently.
   const d = new Date(Math.min(Math.max(seconds, DOS_TIME_MIN), DOS_TIME_MAX) * 1000);
   return {

@@ -1,4 +1,4 @@
-import { DOS_TIME_MAX, DOS_TIME_MIN, readZipDetailed, writeZip } from "../io/zip.js";
+import { DOS_TIME_MIN, readZipDetailed, writeZip } from "../io/zip.js";
 import { VirtualFs } from "../io/vfs.js";
 import { JavaPack } from "../java/javaPack.js";
 import { mergeJavaPacks } from "../java/mergePacks.js";
@@ -87,6 +87,17 @@ const STAGES: PipelineStage[] = [
 ];
 
 /**
+ * Build time in Unix seconds, clamped so the manifest version and the zip
+ * mtimes describe the same moment: DOS dates start in 1980, and the manifest
+ * version holds 32 bits of seconds, which run out on 2106-02-07.
+ */
+function clampBuildTime(buildTime: number | undefined): number {
+  const seconds = Math.floor(buildTime ?? Date.now() / 1000);
+  if (Number.isNaN(seconds)) throw new RangeError(`buildTime must be a number of seconds, got ${buildTime}`);
+  return Math.min(Math.max(seconds, DOS_TIME_MIN), 0xffffffff);
+}
+
+/**
  * Convert one Java pack, or merge several into one Bedrock pack.
  *
  * Servers commonly run a stack of resource packs, but a Bedrock client can only
@@ -151,12 +162,7 @@ export async function convertPack(
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,
-    // Clamped to what a zip timestamp can hold, so the manifest version and the
-    // entry mtimes always describe the same moment.
-    buildTime: Math.min(
-      Math.max(Math.floor(options?.buildTime ?? Date.now() / 1000), DOS_TIME_MIN),
-      DOS_TIME_MAX,
-    ),
+    buildTime: clampBuildTime(options?.buildTime),
   };
 
   const timings = new Timings();
