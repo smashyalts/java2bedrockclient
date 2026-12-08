@@ -58,7 +58,7 @@ export interface WriteZipOptions {
  * deflate data from any compressor, and so the bytes depend only on the files
  * and the mtime: entries are sorted, the DOS timestamp is built from UTC
  * fields (zipSync reads local time, so the same build differed between time
- * zones), and there are no extra fields.
+ * zones), and there are no extra fields below 4 GB.
  */
 export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Array {
   const { time, date } = dosDateTime(options.mtime ?? Math.floor(Date.now() / 1000));
@@ -98,11 +98,14 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
     lv.setUint16(26, name.length, true);
     local.set(name, 30);
 
-    const central = new Uint8Array(46 + name.length);
+    // Past 4 GB the entry's offset no longer fits the header field: it moves
+    // into a ZIP64 extra field and the field holds 0xFFFFFFFF.
+    const farOffset = offset > 0xffffffff;
+    const central = new Uint8Array(46 + name.length + (farOffset ? 12 : 0));
     const cv = new DataView(central.buffer);
     cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);
-    cv.setUint16(6, 20, true);
+    cv.setUint16(4, farOffset ? 45 : 20, true);
+    cv.setUint16(6, farOffset ? 45 : 20, true);
     cv.setUint16(8, flags, true);
     cv.setUint16(10, method, true);
     cv.setUint16(12, time, true);
@@ -111,37 +114,70 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
     cv.setUint32(20, body.length, true);
     cv.setUint32(24, data.length, true);
     cv.setUint16(28, name.length, true);
-    cv.setUint32(42, offset, true);
+    cv.setUint32(42, farOffset ? 0xffffffff : offset, true);
     central.set(name, 46);
+    if (farOffset) {
+      cv.setUint16(30, 12, true);
+      cv.setUint16(46 + name.length, 0x0001, true);
+      cv.setUint16(48 + name.length, 8, true);
+      cv.setBigUint64(50 + name.length, BigInt(offset), true);
+    }
 
     locals.push(local, body);
     centrals.push(central);
     offset += local.length + body.length;
-    if (offset > 0xffffffff) throw new Error("pack too large for a zip without ZIP64 (over 4 GB)");
   }
-  if (centrals.length > 0xffff) throw new Error("pack has too many files for a zip without ZIP64 (over 65535)");
 
+  // More than 65,535 entries, or a central directory past 4 GB, needs the
+  // ZIP64 end records; the classic one then carries 0xFFFF/0xFFFFFFFF markers.
+  const count = centrals.length;
   const centralSize = centrals.reduce((n, c) => n + c.length, 0);
+  const zip64 = count > 0xffff || offset > 0xffffffff || centralSize > 0xffffffff;
+  const tail: Uint8Array[] = [];
+  if (zip64) {
+    const record = new Uint8Array(56);
+    const rv = new DataView(record.buffer);
+    rv.setUint32(0, 0x06064b50, true);
+    rv.setBigUint64(4, 44n, true);
+    rv.setUint16(12, 45, true);
+    rv.setUint16(14, 45, true);
+    rv.setBigUint64(24, BigInt(count), true);
+    rv.setBigUint64(32, BigInt(count), true);
+    rv.setBigUint64(40, BigInt(centralSize), true);
+    rv.setBigUint64(48, BigInt(offset), true);
+    const locator = new Uint8Array(20);
+    const lv = new DataView(locator.buffer);
+    lv.setUint32(0, 0x07064b50, true);
+    lv.setBigUint64(8, BigInt(offset + centralSize), true);
+    lv.setUint32(16, 1, true);
+    tail.push(record, locator);
+  }
   const end = new Uint8Array(22);
   const ev = new DataView(end.buffer);
   ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(8, centrals.length, true);
-  ev.setUint16(10, centrals.length, true);
-  ev.setUint32(12, centralSize, true);
-  ev.setUint32(16, offset, true);
+  ev.setUint16(8, Math.min(count, 0xffff), true);
+  ev.setUint16(10, Math.min(count, 0xffff), true);
+  ev.setUint32(12, Math.min(centralSize, 0xffffffff), true);
+  ev.setUint32(16, Math.min(offset, 0xffffffff), true);
+  tail.push(end);
 
-  const out = new Uint8Array(offset + centralSize + end.length);
+  const out = new Uint8Array(offset + centralSize + tail.reduce((n, t) => n + t.length, 0));
   let at = 0;
-  for (const part of [...locals, ...centrals, end]) {
+  for (const part of [...locals, ...centrals, ...tail]) {
     out.set(part, at);
     at += part.length;
   }
   return out;
 }
 
+/** Earliest and latest times a DOS timestamp holds: 1980-01-01 and 2107-12-31. */
+export const DOS_TIME_MIN = 315532800;
+export const DOS_TIME_MAX = 4354819198;
+
 /** DOS time and date fields for a Unix time, from its UTC fields. */
 function dosDateTime(seconds: number): { time: number; date: number } {
-  const d = new Date(Math.max(seconds, 315532800) * 1000);
+  // The year is 7 bits from 1980; outside that range it would wrap silently.
+  const d = new Date(Math.min(Math.max(seconds, DOS_TIME_MIN), DOS_TIME_MAX) * 1000);
   return {
     time: (d.getUTCHours() << 11) | (d.getUTCMinutes() << 5) | (d.getUTCSeconds() >> 1),
     date: ((d.getUTCFullYear() - 1980) << 9) | ((d.getUTCMonth() + 1) << 5) | d.getUTCDate(),

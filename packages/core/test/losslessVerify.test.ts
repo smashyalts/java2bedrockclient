@@ -5,6 +5,7 @@ import { convertPack, readZip } from "../src/index.js";
 import { VirtualFs } from "../src/io/vfs.js";
 import { decodePng, pngChunk } from "../src/image/png.js";
 import { decodeReferencePng, verifyLossless, verifyLosslessPacks } from "../src/verify/lossless.js";
+import { timestampVersion } from "../src/bedrock/manifest.js";
 
 const BUILD_TIME = 1_700_000_000;
 
@@ -144,6 +145,12 @@ describe("converter PNG decoder", () => {
 });
 
 describe("lossless verifier on a real conversion", () => {
+  it("clamps buildTime so the manifest version matches the zip timestamps", async () => {
+    const res = await convertPack(fixturePack(), { packName: "V", buildTime: 0 });
+    const manifest = JSON.parse(readZip(res.mcpack).readText("manifest.json")!);
+    expect(manifest.header.version).toEqual(timestampVersion(315532800)); // 1980-01-01, as the zip
+  });
+
   it("optimizer output is lossless and reproducible against the unoptimized reference", async () => {
     const zip = fixturePack();
     const ref = await convertPack(zip, { packName: "V", optimizePack: false, buildTime: BUILD_TIME });

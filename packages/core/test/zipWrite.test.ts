@@ -49,6 +49,23 @@ describe("writeZip", () => {
     for (const p of sample().list()) expect(back.read(p)).toEqual(sample().read(p));
   });
 
+  it("writes ZIP64 end records past 65,535 entries, and reads back every file", () => {
+    const v = new VirtualFs();
+    for (let i = 0; i < 70_000; i++) v.writeText(`f/${i}.txt`, String(i));
+    const zip = writeZip(v, { mtime: 0 });
+    const tail = new DataView(zip.buffer, zip.byteOffset + zip.length - 22);
+    expect(tail.getUint16(10, true)).toBe(0xffff); // classic count saturated
+    const back = readZip(zip);
+    expect(back.size).toBe(70_000);
+    expect(back.readText("f/69999.txt")).toBe("69999");
+  });
+
+  it("clamps timestamps to the DOS range instead of wrapping the year", () => {
+    const year = (zip: Uint8Array): number => 1980 + (zipEntrySizes(zip)[0]!.mtimeDos >>> 25);
+    expect(year(writeZip(sample(), { mtime: 0 }))).toBe(1980);
+    expect(year(writeZip(sample(), { mtime: 5_000_000_000 }))).toBe(2107);
+  });
+
   it("maxCompression never grows an entry, is deterministic, and round-trips", () => {
     const v = sample();
     // Repetitive JSON of the shape geometry files have, where zlib's matcher

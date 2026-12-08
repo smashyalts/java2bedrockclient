@@ -1,4 +1,4 @@
-import { readZipDetailed, writeZip } from "../io/zip.js";
+import { DOS_TIME_MAX, DOS_TIME_MIN, readZipDetailed, writeZip } from "../io/zip.js";
 import { VirtualFs } from "../io/vfs.js";
 import { JavaPack } from "../java/javaPack.js";
 import { mergeJavaPacks } from "../java/mergePacks.js";
@@ -151,7 +151,12 @@ export async function convertPack(
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,
-    buildTime: options?.buildTime ?? Math.floor(Date.now() / 1000),
+    // Clamped to what a zip timestamp can hold, so the manifest version and the
+    // entry mtimes always describe the same moment.
+    buildTime: Math.min(
+      Math.max(Math.floor(options?.buildTime ?? Date.now() / 1000), DOS_TIME_MIN),
+      DOS_TIME_MAX,
+    ),
   };
 
   const timings = new Timings();
@@ -314,7 +319,7 @@ export async function convertPack(
   if (meResult.models.length > 0) {
     const meVfs = new VirtualFs();
     for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
-    modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime });
+    modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime, maxCompression: opts.maxCompression });
     ctx.report.converted(
       "modelengine",
       `${meResult.models.length} ModelEngine model(s) from .bbmodel blueprints`,
