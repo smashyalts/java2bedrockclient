@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { zipSync, zlibSync } from "fflate";
+import { zipSync, zlibSync, deflateSync } from "fflate";
 import { convertPack, readZip } from "../src/index.js";
 import { createImage, encodePng, pngChunk, precheckPngBytes, readPngHeader } from "../src/image/png.js";
 import { VirtualFs } from "../src/io/vfs.js";
@@ -190,6 +190,45 @@ describe("round 3 fixes", () => {
       expect(isCleanRelativePath(path)).toBe(true);
       expect(path.length).toBeLessThanOrEqual(79);
     }
+  });
+
+  it("uses an injected raw-deflate implementation for the zip output", async () => {
+    const tex = solidPng(16, 16);
+    const pack = zipOf({
+      "pack.mcmeta": JSON.stringify({ pack: { pack_format: 34 } }),
+      "assets/minecraft/textures/block/stone.png": tex,
+    });
+    let calls = 0;
+    const result = await convertPack(pack, {
+      packName: "Deflate",
+      zipDeflater: (data, level) => {
+        calls++;
+        expect(level).toBe(6);
+        return deflateSync(data, { level: 6 });
+      },
+    });
+    expect(calls).toBeGreaterThan(0);
+    expect(readZip(result.mcpack).has("manifest.json")).toBe(true);
+  });
+
+  it("runs an injected recompressor during normal lossless optimization (no maxCompression flag)", async () => {
+    const tex = solidPng(16, 16);
+    const pack = zipOf({
+      "pack.mcmeta": JSON.stringify({ pack: { pack_format: 34 } }),
+      "pack.png": tex,
+    });
+    let seen = 0;
+    const result = await convertPack(pack, {
+      packName: "Recompress",
+      recompressor: {
+        async run(pngs) {
+          seen = pngs.length;
+          return pngs.map(() => undefined);
+        },
+      },
+    });
+    expect(seen).toBeGreaterThan(0);
+    expect(result.mcpack.length).toBeGreaterThan(0);
   });
 
   it("reads back a small zip written by writeZip", () => {

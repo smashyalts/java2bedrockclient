@@ -113,10 +113,14 @@ ModelEngine post-step, result assembly and zip writing. Planned extractions:
 ## 7. Host isolation
 
 - **Web:** conversion runs in a module Web Worker through Comlink; encode and
-  zopfli pools spawn lazily, replace dead workers, and bound every job with a
-  timeout. Config zips are capped at 16 files / 256 MB each / 512 MB aggregate
-  before reading, passed by structured clone and used directly (no triple copy).
-  Cancel rejects the pending conversion promise and terminates the worker.
+  oxipng pools spawn lazily, replace dead workers, and bound every job with a
+  timeout. Lossless optimization is on by default: oxipng level 2 over every PNG
+  (maxCompression raises it to level 4–6) and `libdeflate-wasm` raw DEFLATE for
+  the zip (level 6 default, level 12 max), both single-threaded/WASM and
+  GitHub-Pages compatible (see `docs/benchmarks.md`). Config zips are capped at
+  16 files / 256 MB each / 512 MB aggregate before reading, passed by structured
+  clone and used directly (no triple copy). Cancel rejects the pending
+  conversion promise and terminates the worker.
 - **API:** `ConvertPool` keeps up to `CONVERT_CONCURRENCY` long-lived forked
   children, queues up to `CONVERT_QUEUE_MAX` jobs, enforces
   `CONVERT_TIMEOUT_MS` (clamped to the `setTimeout` maximum) and

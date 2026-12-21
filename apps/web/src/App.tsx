@@ -292,7 +292,8 @@ export function App() {
               />
               <span>
                 <b style={{ color: "var(--text)" }}>Lossless pack optimization</b> — minify JSON, merge
-                duplicate + drop unused textures (never changes what players see)
+                duplicate + drop unused textures, optimize every PNG with oxipng, compress the zip with
+                libdeflate (never changes what players see)
               </span>
             </label>
             <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -303,9 +304,9 @@ export function App() {
                 onChange={(e) => setMaxCompression(e.target.checked)}
               />
               <span>
-                <b style={{ color: "var(--text)" }}>Maximum compression</b> — losslessly recompress every
-                texture (oxipng) and squeeze the zip harder; ~5–7% smaller packs. Runs in background
-                threads; adds a minute or two on big packs.
+                <b style={{ color: "var(--text)" }}>Maximum compression</b> — raises oxipng from the
+                default level 2 to the level below and uses libdeflate level 12 for the zip; a few % smaller
+                packs at the cost of noticeably more time on big packs.
               </span>
             </label>
             {optimizePack && maxCompression && (

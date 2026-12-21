@@ -113,6 +113,8 @@ export interface ConvertOptions {
    * reads SOURCE_DATE_EPOCH — and the same input converts to the same bytes.
    */
   buildTime?: number;
+  /** Optional browser/WASM raw-deflate implementation (e.g. libdeflate-wasm). */
+  zipDeflater?: (data: Uint8Array, level: number) => Uint8Array;
   /** Optional resource-policy overrides (see DEFAULT_LIMITS). */
   limits?: Partial<Limits>;
 }

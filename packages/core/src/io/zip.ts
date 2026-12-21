@@ -36,11 +36,15 @@ export interface WriteZipOptions {
   /** Entry mtime, Unix seconds (default now). Clamped to the DOS epoch, 1980. */
   mtime?: number;
   /**
-   * Also try pako's deflate (a port of zlib) on text entries (JSON, lang,
-   * mcmeta, yml/txt-like) and keep whichever of the two is smaller. Measured
-   * on real packs it beats fflate by 2-5% on JSON and lang files; on PNG and
-   * OGG it gains nothing (their deflate is already near-optimal), so the
-   * expensive second pass is skipped there.
+   * Optional raw-DEFLATE implementation (e.g. libdeflate-wasm in the browser).
+   * When provided it replaces fflate for every compressed entry; level 6 is
+   * used by default, level 12 when maxCompression is on. Output must be a raw
+   * RFC 1951 stream (no zlib/gzip header).
+   */
+  deflateRaw?: (data: Uint8Array, level: number) => Uint8Array;
+  /**
+   * Opt-in extra compression: with the built-in fflate path this also tries
+   * pako on large text; with an injected deflater it raises the level to 12.
    */
   maxCompression?: boolean;
 }
@@ -95,13 +99,16 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
     let body: Uint8Array = data;
     let method = 0;
     if (data.length >= MIN_DEFLATE_BYTES && !shouldStore(path)) {
-      const deflated = deflateSync(data, { level: 9 });
+      const custom = options.deflateRaw;
+      const deflated = custom !== undefined
+        ? custom(data, options.maxCompression ? 12 : 6)
+        : deflateSync(data, { level: 9 });
       if (deflated.length < body.length) {
         body = deflated;
         method = 8;
-        // A second pako pass only pays off on large text; running it on every
-        // JSON entry doubled zip time for ~0 bytes (R3 perf).
-        if (options.maxCompression && isTextEntry(path) && data.length >= 16 * 1024) {
+        // Built-in fflate path only: pako's second pass helps large text.
+        // With an injected deflater (libdeflate) that pass is redundant.
+        if (custom === undefined && options.maxCompression && isTextEntry(path) && data.length >= 16 * 1024) {
           const alt = pakoDeflateRaw(data, { level: 9, memLevel: 9 });
           if (alt.length < body.length) body = alt;
         }

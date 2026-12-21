@@ -181,6 +181,7 @@ export async function convertPack(
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,
     buildTime: options?.buildTime ?? Math.floor(Date.now() / 1000),
+    zipDeflater: options?.zipDeflater,
     limits: options?.limits,
   };
   const limits = resolveLimits(options?.limits);
@@ -370,7 +371,7 @@ export async function convertPack(
     try {
       const meVfs = new VirtualFs();
       for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
-      modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime });
+      modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime, deflateRaw: opts.zipDeflater });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       meResult.failed.push({ source: "modelengine_input.zip", reason: safeReportText(reason, 300) });
@@ -395,7 +396,11 @@ export async function convertPack(
   const hasMappings = Object.keys(ctx.geyserMappings.items).length > 0;
   const hasBlocks = Object.keys(ctx.geyserBlocks).length > 0;
   const zipStart = now();
-  const mcpack = writeZip(ctx.bedrock, { mtime: opts.buildTime, maxCompression: opts.maxCompression });
+  const mcpack = writeZip(ctx.bedrock, {
+    mtime: opts.buildTime,
+    maxCompression: opts.maxCompression,
+    deflateRaw: opts.zipDeflater,
+  });
   timings.stage("zip.write", now() - zipStart);
   return {
     mcpack,

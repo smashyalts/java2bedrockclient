@@ -240,7 +240,7 @@ export const optimizeStage: PipelineStage = {
     // packs are mostly small sprites, and on a real pack the files under the
     // floor held a third of what oxipng could save (3.4% more off the PNGs).
     let zopflied = 0;
-    if (ctx.options.maxCompression) {
+    if (ctx.options.maxCompression || ctx.options.recompressor !== undefined) {
       const floor = ctx.options.recompressor !== undefined ? 0 : ZOPFLI_MIN_BYTES;
       const candidates: { path: string; bytes: Uint8Array }[] = [];
       for (const path of ctx.bedrock.list({ suffix: ".png" })) {
@@ -281,11 +281,14 @@ export const optimizeStage: PipelineStage = {
 
     const after = packSize(ctx);
     if (before > after) {
-      const zopfliNote = !ctx.options.maxCompression
-        ? "max compression off (enable it for a further ~5–7% off the pack)"
-        : zopflied === 0 && ctx.options.recompressor !== undefined
-          ? "0 recompressed — this browser could not run the optimizer wasm; use the CLI/API for guaranteed max compression"
-          : `${zopflied} texture(s) recompressed`;
+      const zopfliNote =
+        ctx.options.recompressor !== undefined
+          ? zopflied === 0
+            ? "PNG optimizer pool returned no smaller files (wasm unavailable or already optimal)"
+            : `${zopflied} texture(s) losslessly optimized with oxipng`
+          : !ctx.options.maxCompression
+            ? "max compression off (enable it for a further ~5–7% off the pack)"
+            : `${zopflied} texture(s) recompressed`;
       ctx.report.converted("optimize", "lossless pack optimization", [
         `${swept} unreferenced texture(s) removed, ${merged} duplicate texture(s) merged, ${reencoded} texture(s) re-encoded smaller, ${zopfliNote}, JSON minified — ${formatBytes(before - after)} saved (${before} → ${after} bytes uncompressed)`,
       ]);

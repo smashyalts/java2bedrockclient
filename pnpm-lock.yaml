@@ -44,6 +44,9 @@ importers:
       comlink:
         specifier: ^4.4.1
         version: 4.4.2
+      libdeflate-wasm:
+        specifier: 1.0.0
+        version: 1.0.0
       react:
         specifier: ^18.3.1
         version: 18.3.1
@@ -853,6 +856,10 @@ packages:
   jsonc-parser@3.3.1:
     resolution: {integrity: sha512-HUgH65KyejrUFPvHFPbqOY0rsFip3Bo5wb4ngvdi1EpCYWUQDC5V+Y7mZws+DLkr4M//zQJoanu1SP+87Dv1oQ==}
 
+  libdeflate-wasm@1.0.0:
+    resolution: {integrity: sha512-TM50SG80TAwgEHFkJNAub+L//nOo4Zttk27nFfT5TKN37SUvta7HIf0JIMfpBpdJ487A4XWIXqIvdY/dx3hO1g==}
+    engines: {node: '>=20.16'}
+
   loose-envify@1.4.0:
     resolution: {integrity: sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==}
     hasBin: true
@@ -1656,6 +1663,8 @@ snapshots:
   json5@2.2.3: {}
 
   jsonc-parser@3.3.1: {}
+
+  libdeflate-wasm@1.0.0: {}
 
   loose-envify@1.4.0:
     dependencies:
