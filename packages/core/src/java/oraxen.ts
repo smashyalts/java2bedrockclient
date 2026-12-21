@@ -62,15 +62,18 @@ export function parseOraxenConfigZip(zipBytes: Uint8Array): OraxenHints {
  * files are read.
  */
 export function parseOraxenConfigZips(zips: Uint8Array[]): OraxenHints {
+  // Null-prototype hint tables: keys come from plugin configs / the pack, so a
+  // key like "constructor" or "__proto__" must be stored as an ordinary entry
+  // rather than hitting Object.prototype (R-09/R-29).
   const hints: OraxenHints = {
-    baseItems: {},
-    displayNames: {},
-    equippables: {},
-    colors: {},
-    cmdKeys: {},
+    baseItems: Object.create(null) as Record<string, string>,
+    displayNames: Object.create(null) as Record<string, string>,
+    equippables: Object.create(null) as Record<string, { asset: string; slot: string }>,
+    colors: Object.create(null) as Record<string, number>,
+    cmdKeys: Object.create(null) as Record<string, string>,
     backpacks: [],
     furniture: [],
-    furnitureTransforms: {},
+    furnitureTransforms: Object.create(null) as Record<string, FurnitureTransform>,
     files: 0,
     items: 0,
   };
@@ -78,12 +81,31 @@ export function parseOraxenConfigZips(zips: Uint8Array[]): OraxenHints {
   const furnitureSet = new Set<string>();
   // Pre-pass: collect every top-level entry across all zips so `template:`
   // references (Nexo templates that carry the material/model, often in a
-  // separate core file) resolve regardless of file/zip order.
+  // separate core file) resolve regardless of file/zip order. Each zip is
+  // opened once and each YAML is parsed once; both passes share the parsed
+  // documents (the zip and YAML used to be read twice per upload).
   const templates = new Map<string, Record<string, unknown>>();
-  for (const zipBytes of zips) collectTemplates(zipBytes, templates);
-  const craftEngine = newCraftEngineState();
+  const opened: { vfs: VirtualFs; docs: Map<string, unknown> }[] = [];
   for (const zipBytes of zips) {
-    parseOne(zipBytes, hints, backpackSet, furnitureSet, templates, craftEngine);
+    const { vfs } = readZipDetailed(zipBytes);
+    const docs = new Map<string, unknown>();
+    for (const path of listYaml(vfs)) {
+      const text = vfs.readText(path);
+      if (text === undefined) continue;
+      let doc: unknown;
+      try {
+        doc = load(text);
+      } catch {
+        doc = undefined;
+      }
+      docs.set(path, doc);
+      collectTemplateDoc(doc, templates);
+    }
+    opened.push({ vfs, docs });
+  }
+  const craftEngine = newCraftEngineState();
+  for (const { vfs, docs } of opened) {
+    parseOne(vfs, docs, hints, backpackSet, furnitureSet, templates, craftEngine);
   }
   // Resolve material+cmd backpack refs now that every item is known.
   for (const ref of backpackSet) {
@@ -101,31 +123,20 @@ function listYaml(vfs: VirtualFs): string[] {
 }
 
 /** Collect every top-level yml entry (potential `template:` target) by key. */
-function collectTemplates(zipBytes: Uint8Array, templates: Map<string, Record<string, unknown>>): void {
-  const { vfs } = readZipDetailed(zipBytes);
-  for (const path of listYaml(vfs)) {
-    const text = vfs.readText(path);
-    if (text === undefined) continue;
-    let doc: unknown;
-    try {
-      doc = load(text);
-    } catch {
-      continue;
+function collectTemplateDoc(doc: unknown, templates: Map<string, Record<string, unknown>>): void {
+  if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return;
+  const root = doc as Record<string, unknown>;
+  const add = (key: string, value: unknown): void => {
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      templates.set(key.toLowerCase(), value as Record<string, unknown>);
     }
-    if (doc === null || typeof doc !== "object" || Array.isArray(doc)) continue;
-    const root = doc as Record<string, unknown>;
-    const add = (key: string, value: unknown): void => {
-      if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-        templates.set(key.toLowerCase(), value as Record<string, unknown>);
-      }
-    };
-    for (const [key, value] of Object.entries(root)) add(key, value);
-    // ItemsAdder nests item/template definitions under an `items:` section, and
-    // references templates with `variant_of` (see resolveTemplate).
-    const items = root["items"];
-    if (items !== null && typeof items === "object" && !Array.isArray(items)) {
-      for (const [key, value] of Object.entries(items as Record<string, unknown>)) add(key, value);
-    }
+  };
+  for (const [key, value] of Object.entries(root)) add(key, value);
+  // ItemsAdder nests item/template definitions under an `items:` section, and
+  // references templates with `variant_of` (see resolveTemplate).
+  const items = root["items"];
+  if (items !== null && typeof items === "object" && !Array.isArray(items)) {
+    for (const [key, value] of Object.entries(items as Record<string, unknown>)) add(key, value);
   }
 }
 
@@ -147,28 +158,39 @@ function resolveTemplate(
   key: string,
   value: unknown,
   templates: Map<string, Record<string, unknown>>,
+  cache?: Map<string, Record<string, unknown>>,
 ): unknown {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
   let obj = value as Record<string, unknown>;
-  let ref = templateRef(obj);
+  const ref = templateRef(obj);
   if (ref === undefined) return substitutePlaceholders(obj, key);
 
-  const chain: Record<string, unknown>[] = [];
-  const seen = new Set<string>();
-  while (ref !== undefined && !seen.has(ref.toLowerCase())) {
-    seen.add(ref.toLowerCase());
-    const tmpl = templates.get(ref.toLowerCase());
-    if (tmpl === undefined) break;
-    chain.push(tmpl);
-    ref = templateRef(tmpl);
+  // The merged template chain depends only on the chain, not on the item, so
+  // cache it per archive: N items sharing a template used to re-walk and
+  // re-merge the template chain N times (O(N²) object copies).
+  let merged: Record<string, unknown> | undefined = cache?.get(ref.toLowerCase());
+  if (merged === undefined) {
+    const chain: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let next: string | undefined = ref;
+    // Cap the chain so a long template ladder cannot make merging quadratic.
+    while (next !== undefined && !seen.has(next.toLowerCase()) && chain.length < 16) {
+      seen.add(next.toLowerCase());
+      const tmpl = templates.get(next.toLowerCase());
+      if (tmpl === undefined) break;
+      chain.push(tmpl);
+      next = templateRef(tmpl);
+    }
+    // Merge templates root-first (deepest default).
+    merged = {};
+    for (const t of chain.reverse()) merged = deepMerge(merged, t);
+    cache?.set(ref.toLowerCase(), merged);
   }
-  // Merge templates root-first (deepest default), then the item on top.
-  let merged: Record<string, unknown> = {};
-  for (const t of chain.reverse()) merged = deepMerge(merged, t);
-  merged = deepMerge(merged, obj);
-  delete merged["template"];
-  delete merged["variant_of"];
-  obj = merged;
+  // Item fields win over the template chain.
+  const combined = deepMerge(merged, obj);
+  delete combined["template"];
+  delete combined["variant_of"];
+  obj = combined;
   return substitutePlaceholders(obj, key);
 }
 
@@ -176,30 +198,48 @@ function resolveTemplate(
 function deepMerge(
   base: Record<string, unknown>,
   over: Record<string, unknown>,
+  depth = 0,
 ): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...base };
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(base)) {
+    Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+  }
+  // YAML anchors can build cyclic graphs (js-yaml with maxAliases: -1) and
+  // obliterate the stack in a recursive merge; stop recursing past a sane depth.
+  if (depth > 32) {
+    for (const [k, v] of Object.entries(over)) {
+      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+    return out;
+  }
   for (const [k, v] of Object.entries(over)) {
-    const b = out[k];
+    const b = Object.hasOwn(out, k) ? out[k] : undefined;
+    let merged: unknown = v;
     if (
       b !== null && typeof b === "object" && !Array.isArray(b) &&
       v !== null && typeof v === "object" && !Array.isArray(v)
     ) {
-      out[k] = deepMerge(b as Record<string, unknown>, v as Record<string, unknown>);
-    } else {
-      out[k] = v;
+      merged = deepMerge(b as Record<string, unknown>, v as Record<string, unknown>, depth + 1);
     }
+    Object.defineProperty(out, k, { value: merged, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }
 
 /** Replace the Nexo `<item_id>` placeholder with the item key in all strings. */
-function substitutePlaceholders(value: unknown, itemId: string): unknown {
+function substitutePlaceholders(value: unknown, itemId: string, depth = 0): unknown {
   if (typeof value === "string") return value.replace(/<item_id>/g, itemId);
-  if (Array.isArray(value)) return value.map((v) => substitutePlaceholders(v, itemId));
+  if (depth > 32) return value; // cyclic alias guard
+  if (Array.isArray(value)) return value.map((v) => substitutePlaceholders(v, itemId, depth + 1));
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = substitutePlaceholders(v, itemId);
+      Object.defineProperty(out, k, {
+        value: substitutePlaceholders(v, itemId, depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -207,15 +247,14 @@ function substitutePlaceholders(value: unknown, itemId: string): unknown {
 }
 
 function parseOne(
-  zipBytes: Uint8Array,
+  vfs: VirtualFs,
+  docs: Map<string, unknown>,
   hints: OraxenHints,
   backpackSet: Set<string>,
   furnitureSet: Set<string>,
   templates: Map<string, Record<string, unknown>>,
   craftEngine: CraftEngineState,
 ): void {
-  const { vfs } = readZipDetailed(zipBytes);
-
   // A datapack carries its item/material bindings in loot tables, recipes and
   // advancements rather than YAML, so read those too. Deliberately not an early
   // return: one upload can legitimately hold both (a zipped `plugins/` folder,
@@ -224,15 +263,8 @@ function parseOne(
   // and back-cosmetic position the configs declare.
   if (isDatapack(vfs)) parseDatapack(vfs, hints);
 
-  for (const path of listYaml(vfs)) {
-    const text = vfs.readText(path);
-    if (text === undefined) continue;
-    let doc: unknown;
-    try {
-      doc = load(text);
-    } catch {
-      continue; // not our yml / template with invalid syntax
-    }
+  const templateCache = new Map<string, Record<string, unknown>>();
+  for (const doc of docs.values()) {
     if (doc === null || typeof doc !== "object" || Array.isArray(doc)) continue;
     const root = doc as Record<string, unknown>;
 
@@ -322,13 +354,13 @@ function parseOne(
     const iaItems = root["items"];
     if (iaItems !== null && typeof iaItems === "object" && !Array.isArray(iaItems)) {
       for (const [key, value] of Object.entries(iaItems as Record<string, unknown>)) {
-        register(key, resolveTemplate(key, value, templates));
+        register(key, resolveTemplate(key, value, templates, templateCache));
       }
     }
     // Oraxen/Nexo layout: items are top-level keys.
     for (const [key, value] of Object.entries(root)) {
       if (key === "items" || key === "info") continue;
-      register(key, resolveTemplate(key, value, templates));
+      register(key, resolveTemplate(key, value, templates, templateCache));
     }
 
     if (found > 0) {

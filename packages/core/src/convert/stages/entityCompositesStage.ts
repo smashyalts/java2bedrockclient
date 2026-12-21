@@ -82,6 +82,19 @@ const DOUBLE_CHESTS: [string, string, string][] = [
   ["christmas_left", "christmas_right", "christmas_double"],
 ];
 
+/** PNG IHDR bit depth (byte 24), or 8 when the bytes are not a readable PNG header. */
+function pngBitDepth(bytes: Uint8Array): number {
+  return bytes.length > 24 && bytes[0] === 0x89 && bytes[1] === 0x50 ? bytes[24]! : 8;
+}
+
+/**
+ * Re-encoding a 16-bit chest through the 8-bit RGBA pipeline quantises its
+ * colours (the optimizer deliberately refuses to touch >8-bit PNGs, so this
+ * stage was silently defeating that guarantee). Leave those textures in their
+ * Java layout and say so in the report instead.
+ */
+const MAX_CHEST_FACTOR = 16;
+
 export const entityCompositesStage: PipelineStage = {
   name: "entity-composites",
   run(ctx: ConversionContext): void {
@@ -93,9 +106,25 @@ export const entityCompositesStage: PipelineStage = {
       const path = `textures/entity/chest/${chest}.png`;
       const bytes = ctx.bedrock.read(path);
       if (bytes === undefined) continue;
+      if (pngBitDepth(bytes) > 8) {
+        ctx.report.approximated(
+          "entity-composites",
+          path,
+          "16-bit chest texture left in its Java layout — re-encoding would quantise it to 8-bit",
+        );
+        continue;
+      }
       try {
         const image = decodePng(bytes);
-        const factor = Math.max(1, Math.floor(image.width / 64));
+        const rawFactor = Math.max(1, Math.floor(image.width / 64));
+        const factor = Math.min(MAX_CHEST_FACTOR, rawFactor);
+        if (rawFactor > MAX_CHEST_FACTOR) {
+          ctx.report.approximated(
+            "entity-composites",
+            path,
+            `chest texture is ${image.width}px wide; capped the composite factor at ${MAX_CHEST_FACTOR}`,
+          );
+        }
         const out = createImage(64 * factor, 64 * factor);
         applyOps(out, SINGLE_CHEST_OPS, factor, { left: image, right: image });
         ctx.bedrock.write(path, encodePng(out));
@@ -111,10 +140,26 @@ export const entityCompositesStage: PipelineStage = {
       const leftBytes = ctx.bedrock.read(leftPath);
       const rightBytes = ctx.bedrock.read(rightPath);
       if (leftBytes === undefined || rightBytes === undefined) continue;
+      if (pngBitDepth(leftBytes) > 8 || pngBitDepth(rightBytes) > 8) {
+        ctx.report.approximated(
+          "entity-composites",
+          leftPath,
+          "16-bit chest half left in its Java layout — re-encoding would quantise it to 8-bit",
+        );
+        continue;
+      }
       try {
         const leftImage = decodePng(leftBytes);
         const rightImage = decodePng(rightBytes);
-        const factor = Math.max(1, Math.floor(leftImage.width / 64));
+        const rawFactor = Math.max(1, Math.floor(Math.min(leftImage.width, rightImage.width) / 64));
+        const factor = Math.min(MAX_CHEST_FACTOR, rawFactor);
+        if (rawFactor > MAX_CHEST_FACTOR) {
+          ctx.report.approximated(
+            "entity-composites",
+            leftPath,
+            `chest texture is ${leftImage.width}px wide; capped the stitch factor at ${MAX_CHEST_FACTOR}`,
+          );
+        }
         const out = createImage(128 * factor, 64 * factor);
         applyOps(out, DOUBLE_CHEST_OPS, factor, { left: leftImage, right: rightImage });
         ctx.bedrock.write(`textures/entity/chest/${to}.png`, encodePng(out));

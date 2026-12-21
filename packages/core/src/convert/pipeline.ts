@@ -26,6 +26,7 @@ import { blocksStage } from "./stages/blocksStage.js";
 import { packagingStage } from "./stages/packagingStage.js";
 import { optimizeStage } from "./stages/optimizeStage.js";
 import { buildModelEngineInput } from "../modelengine/modelEngineInput.js";
+import { equippableRecord, nullProtoRecord, numberRecord, stringRecord } from "../util/own.js";
 
 export interface ConvertResult {
   /** Bedrock resource pack (.mcpack = zip). */
@@ -137,14 +138,18 @@ export async function convertPack(
     animate2dHeldItems: options?.animate2dHeldItems ?? DEFAULT_OPTIONS.animate2dHeldItems,
     namespaces: options?.namespaces ?? DEFAULT_OPTIONS.namespaces,
     modernBaseItem: options?.modernBaseItem ?? DEFAULT_OPTIONS.modernBaseItem,
-    baseItemHints: options?.baseItemHints ?? DEFAULT_OPTIONS.baseItemHints,
-    displayNameHints: options?.displayNameHints ?? DEFAULT_OPTIONS.displayNameHints,
-    equippableHints: options?.equippableHints ?? DEFAULT_OPTIONS.equippableHints,
-    cmdItemKeys: options?.cmdItemKeys ?? DEFAULT_OPTIONS.cmdItemKeys,
-    colorHints: options?.colorHints ?? DEFAULT_OPTIONS.colorHints,
+    // Hint tables are keyed by pack/plugin names. Rebuild them as
+    // null-prototype records with type-checked values: a model or config key
+    // such as "constructor" or "__proto__" must read back undefined, not an
+    // Object.prototype function (R-09).
+    baseItemHints: stringRecord(options?.baseItemHints ?? DEFAULT_OPTIONS.baseItemHints),
+    displayNameHints: stringRecord(options?.displayNameHints ?? DEFAULT_OPTIONS.displayNameHints),
+    equippableHints: equippableRecord(options?.equippableHints ?? DEFAULT_OPTIONS.equippableHints),
+    cmdItemKeys: stringRecord(options?.cmdItemKeys ?? DEFAULT_OPTIONS.cmdItemKeys),
+    colorHints: numberRecord(options?.colorHints ?? DEFAULT_OPTIONS.colorHints),
     backpackItems: options?.backpackItems ?? DEFAULT_OPTIONS.backpackItems,
     furnitureItems: options?.furnitureItems ?? DEFAULT_OPTIONS.furnitureItems,
-    furnitureTransforms: options?.furnitureTransforms ?? DEFAULT_OPTIONS.furnitureTransforms,
+    furnitureTransforms: nullProtoRecord(options?.furnitureTransforms ?? DEFAULT_OPTIONS.furnitureTransforms),
     configZipProvided: options?.configZipProvided ?? false,
     maxAnimationFrames: options?.maxAnimationFrames ?? DEFAULT_OPTIONS.maxAnimationFrames,
     optimizePack: options?.optimizePack ?? DEFAULT_OPTIONS.optimizePack,
@@ -164,6 +169,7 @@ export async function convertPack(
     progress: progress ?? (() => {}),
     itemTextures: new Map(),
     terrainTextures: new Map(),
+    blockTextureKeys: new Map(),
     geyserMappings: { format_version: 2, items: {} },
     geyserBlocks: {},
     pendingGeometry: [],
@@ -178,6 +184,7 @@ export async function convertPack(
     inferredHostItems: new Map(),
     definitionHostItems: new Map(),
     resolvedModels: new Map(),
+    generatedNames: new Map(),
   };
   ctx.configZipProvided = opts.configZipProvided === true;
 
@@ -242,6 +249,9 @@ export async function convertPack(
       ctx.report.converted("overlays", `${where}${applied.directory}`, [
         `${applied.files} asset file(s) applied over the base pack (Java pack format ${o.target})`,
       ]);
+      for (const note of applied.notes ?? []) {
+        ctx.report.approximated("overlays", `${where}${applied.directory}`, note);
+      }
     }
     if (o.skipped.length > 0) {
       ctx.report.converted("overlays", `${where}${o.skipped.length} overlay(s) for other versions`, [
@@ -266,7 +276,7 @@ export async function convertPack(
       ctx.progress(stage.name, 1, 1);
     }
   } finally {
-    finishTimings();
+    finishTimings(timings);
   }
 
   // Anything still pending after all stages ran was not consumed by the
@@ -325,6 +335,9 @@ export async function convertPack(
     );
   }
   for (const f of meResult.failed) ctx.report.skipped("modelengine", f.source, f.reason);
+  for (const a of meResult.approximations) {
+    for (const note of a.notes) ctx.report.approximated("modelengine", a.source, note);
+  }
 
   const hasMappings = Object.keys(ctx.geyserMappings.items).length > 0;
   const hasBlocks = Object.keys(ctx.geyserBlocks).length > 0;
@@ -399,19 +412,28 @@ function buildDisplayEntityYaml(
     "mappings:",
   ];
   for (const e of entries) {
-    lines.push(`  ${e.key}:`);
-    lines.push(`    type: "${e.type}"`);
+    // Every scalar below can come from an untrusted pack name, a plugin config
+    // string or an API query parameter. JSON.stringify produces a valid YAML
+    // double-quoted scalar (escaping quotes, backslashes and newlines), so a
+    // value like `x"\n  evil:` cannot end the scalar and inject mapping keys
+    // that GeyserDisplayEntity would then parse as real furniture mappings.
+    const scalar = (s: string): string => JSON.stringify(s);
+    const num = (n: number | undefined, fallback: number): number =>
+      typeof n === "number" && Number.isFinite(n) ? n : fallback;
+    lines.push(`  ${scalar(e.key)}:`);
+    lines.push(`    type: ${scalar(e.type)}`);
     if (e.modelData !== undefined) {
-      lines.push(`    model-data: ${e.modelData}`);
+      const modelData = Number.isInteger(e.modelData) ? e.modelData : Math.trunc(num(e.modelData, 0));
+      lines.push(`    model-data: ${modelData}`);
       lines.push(`    item-identifier: "none"`);
     } else {
-      lines.push(`    item-identifier: "${e.identifier}"`);
+      lines.push(`    item-identifier: ${scalar(e.identifier)}`);
     }
     const vanilla = e.vanillaScale ?? false;
     lines.push("    displayentityoptions:");
-    lines.push(`      y-offset: ${(e.yOffset ?? 0).toFixed(3)}`);
+    lines.push(`      y-offset: ${num(e.yOffset, 0).toFixed(3)}`);
     lines.push(`      vanilla-scale: ${vanilla}`);
-    lines.push(`      vanilla-scale-multiplier: ${vanilla ? (e.scaleMultiplier ?? 1).toFixed(4) : 0}`);
+    lines.push(`      vanilla-scale-multiplier: ${vanilla ? num(e.scaleMultiplier, 1).toFixed(4) : 0}`);
     lines.push("      hand: false");
   }
   return lines.join("\n") + "\n";
@@ -432,7 +454,7 @@ const HIDE_TYPE_DEFAULTS = ["minecraft:bone"];
 function buildDisplayEntityConfig(furnitureBaseItems: Set<string>): string {
   const hideTypes = HIDE_TYPE_DEFAULTS.filter((t) => !furnitureBaseItems.has(t));
   const yamlList = (items: string[]): string =>
-    items.length === 0 ? " []" : "\n" + items.map((t) => `  - "${t}"`).join("\n");
+    items.length === 0 ? " []" : "\n" + items.map((t) => `  - ${JSON.stringify(t)}`).join("\n");
   return [
     "# GeyserDisplayEntity config.yml — generated by GeyserConverter.",
     "# Drop this in extensions/geyserdisplayentity/config.yml (back up your own",

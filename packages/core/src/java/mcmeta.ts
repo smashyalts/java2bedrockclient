@@ -11,5 +11,11 @@ export function frameTicks(value: unknown): number {
   // value this helper exists for.
   const n = typeof value === "string" ? Number(value.trim()) : value;
   if (typeof n !== "number" || !Number.isFinite(n)) return 1;
-  return Math.max(1, Math.round(n));
+  // Clamp absurd per-frame durations (a 10^9-tick frame is 1.5 years, and the
+  // interpolated timeline expands one entry per tick — a crafted mcmeta could
+  // otherwise request unbounded work from a tiny file).
+  return Math.min(MAX_FRAME_TICKS, Math.max(1, Math.round(n)));
 }
+
+/** Upper bound for one frame's duration in ticks (50 s at 20 tps). */
+export const MAX_FRAME_TICKS = 1000;

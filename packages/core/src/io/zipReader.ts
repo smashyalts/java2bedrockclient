@@ -1,4 +1,5 @@
-import { inflateSync } from "fflate";
+import { inflateRawBounded } from "./inflate.js";
+import { sanitizeMemberName } from "./pathSafe.js";
 
 /**
  * Resilient zip reader. Pack "protection" tools (Oraxen, PackSquash modes)
@@ -26,16 +27,24 @@ const LOCAL_SIG = 0x04034b50;
 const ZIP64_EOCD_SIG = 0x06064b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
 /** Refuse to allocate more than this for one entry (defends lying size fields). */
-const MAX_ENTRY_SIZE = 512 * 1024 * 1024;
+const MAX_ENTRY_SIZE = 256 * 1024 * 1024;
+/** Total uncompressed bytes one archive may expand to (zip-bomb budget). */
+const MAX_TOTAL_UNCOMPRESSED = 1024 * 1024 * 1024;
+/** Central-directory entry cap (ZIP64 archives can claim billions). */
+const MAX_ZIP_ENTRIES = 200_000;
 
 export function readZipResilient(bytes: Uint8Array): ZipReadResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const result: ZipReadResult = { entries: [], failed: [] };
 
   // Find the LAST end-of-central-directory record (protection tools sometimes
-  // plant fake ones earlier in the file).
+  // plant fake ones earlier in the file). The EOCD is 22 bytes plus a comment
+  // of at most 65,535 bytes, so it must sit inside the final 65,557 bytes —
+  // scanning the whole buffer was O(file size) on every rejected upload
+  // (measured 182 ms for a 200 MB non-zip).
   let eocd = -1;
-  for (let i = bytes.length - 22; i >= 0; i--) {
+  const eocdFloor = Math.max(0, bytes.length - 22 - 0xffff);
+  for (let i = bytes.length - 22; i >= eocdFloor; i--) {
     if (view.getUint32(i, true) === EOCD_SIG) {
       eocd = i;
       break;
@@ -77,6 +86,11 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
   const decoder = new TextDecoder("utf-8");
   let ptr = cdirOffset;
   const seen = new Set<string>();
+  if (totalEntries > MAX_ZIP_ENTRIES) throw new Error(`zip has too many entries (${totalEntries} > ${MAX_ZIP_ENTRIES})`);
+  // Shared decompression budget: a single entry is capped at MAX_ENTRY_SIZE and
+  // the whole archive at MAX_TOTAL_UNCOMPRESSED, so 512 MB of tiny compressed
+  // entries cannot expand into hundreds of GB (R-01).
+  let budget = MAX_TOTAL_UNCOMPRESSED;
 
   for (let i = 0; i < totalEntries && ptr + 46 <= bytes.length; i++) {
     if (view.getUint32(ptr, true) !== CDIR_SIG) break;
@@ -87,18 +101,24 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
     const extraLength = view.getUint16(ptr + 30, true);
     const commentLength = view.getUint16(ptr + 32, true);
     const localOffset = view.getUint32(ptr + 42, true) + shift;
-    const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLength));
+    const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLength));
     ptr += 46 + nameLength + extraLength + commentLength;
 
-    if (name.endsWith("/") || name.length === 0) continue; // directory
+    if (rawName.endsWith("/") || rawName.length === 0) continue; // directory
+    // Reject `..`, absolute/drive paths, control characters BEFORE reading the
+    // entry: downstream tools that extract the emitted pack trust member names.
+    const name = sanitizeMemberName(rawName);
+    if (name === undefined) {
+      result.failed.push({ name: rawName, reason: "unsafe path in archive member name" });
+      continue;
+    }
     if (seen.has(name)) continue; // duplicate entry (protection trick) — first wins
     seen.add(name);
 
     try {
-      result.entries.push({
-        name,
-        data: extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize),
-      });
+      const data = extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize, Math.min(MAX_ENTRY_SIZE, budget));
+      budget -= data.length;
+      result.entries.push({ name, data });
     } catch (err) {
       result.failed.push({ name, reason: err instanceof Error ? err.message : String(err) });
     }
@@ -118,6 +138,7 @@ function extractEntry(
   method: number,
   compressedSize: number,
   uncompressedSize: number,
+  maxBytes: number,
 ): Uint8Array {
   if (localOffset < 0 || localOffset + 30 > bytes.length) {
     throw new Error("local header out of bounds");
@@ -135,14 +156,17 @@ function extractEntry(
   }
   // The uncompressed-size field is a favourite corruption target (Oraxen sets
   // 0xFFFFFFFF everywhere, which makes size-trusting extractors allocate 4 GB).
-  // We never allocate from it — inflate produces the real size on its own.
+  // We never allocate from it — the bounded inflate stops the moment the real
+  // output passes the entry/total budget.
+  if (maxBytes <= 0) throw new Error("archive decompression budget exhausted");
 
   const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
   if (method === 0) {
+    if (compressedSize > maxBytes) throw new Error(`stored entry exceeds the ${maxBytes} byte decompression budget`);
     return compressed.slice();
   }
   if (method === 8) {
-    return inflateSync(compressed);
+    return inflateRawBounded(compressed, maxBytes, `zip entry ${name}`);
   }
   throw new Error(`unsupported compression method ${method}`);
 }
@@ -171,8 +195,10 @@ function findZip64Eocd(
   }
   if (zip64 === -1) {
     // Offsets are relative to the archive start, so prepended junk breaks them.
-    // Scan backwards for the record instead.
-    for (let i = eocd - 56; i >= 0; i--) {
+    // Scan backwards for the record instead, bounded to 1 MiB so a corrupt
+    // archive cannot force an O(file size) scan here too.
+    const floor = Math.max(0, eocd - 56 - 1024 * 1024);
+    for (let i = eocd - 56; i >= floor; i--) {
       if (view.getUint32(i, true) === ZIP64_EOCD_SIG) {
         zip64 = i;
         break;

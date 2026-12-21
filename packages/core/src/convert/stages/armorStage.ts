@@ -3,7 +3,8 @@ import { ARMOR_SLOTS, buildArmorAttachable, buildElytraAttachable, type ArmorPie
 import { parseResourceLocation } from "../../java/javaPack.js";
 import { safeName } from "./itemsStage.js";
 import { alphaBleed, cloneImage, decodeCached, encodePng, firstFrame } from "../../image/png.js";
-import { fitFilePath, fitPathName } from "../../util/packPath.js";
+import { fitFilePath } from "../../util/packPath.js";
+import { uniqueGeneratedName } from "../../util/generatedName.js";
 
 /**
  * Path budget for an armor set name (see {@link fitPathName}): the layer
@@ -59,7 +60,7 @@ export const armorStage: PipelineStage = {
         if (asset?.layers === undefined) continue;
         const set: ArmorSet = {
           id: `${ns}:${name}`,
-          name: fitPathName(safeName(`${ns}_${name}`), ARMOR_TEXTURE_RESERVED),
+          name: uniqueGeneratedName(ctx.generatedNames, "armor", `${ns}_${name}`, ARMOR_TEXTURE_RESERVED),
           origin: path,
         };
         const tex = (id: string | undefined, kind: string): string | undefined => {
@@ -87,7 +88,7 @@ export const armorStage: PipelineStage = {
           sets.get(id) ??
           {
             id,
-            name: fitPathName(safeName(`${ns}_${material}`), ARMOR_TEXTURE_RESERVED),
+            name: uniqueGeneratedName(ctx.generatedNames, "armor", `${ns}_${material}`, ARMOR_TEXTURE_RESERVED),
             origin: path,
           };
         if (layer === "1") set.layer1 ??= path;

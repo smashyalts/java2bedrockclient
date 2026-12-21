@@ -132,6 +132,9 @@ export const optimizeStage: PipelineStage = {
     // --- 1. Merge duplicate textures (all paths, not just geyser_custom). ---
     // References use the path without extension (attachables, item_texture,
     // terrain_texture, render controllers all point at "textures/..../name").
+    // The 64-bit FNV hash is only an index: two different images can collide,
+    // and merging on the hash alone would silently replace one with another.
+    // Every candidate is compared byte-for-byte before anything is deleted.
     const byHash = new Map<string, string>();
     const rewrites = new Map<string, string>();
     let merged = 0;
@@ -144,11 +147,12 @@ export const optimizeStage: PipelineStage = {
       const canonical = byHash.get(hash);
       if (canonical === undefined) {
         byHash.set(hash, path);
-      } else {
+      } else if (sameBytes(ctx.bedrock.read(canonical), bytes)) {
         ctx.bedrock.delete(path);
         rewrites.set(stripExt(path), stripExt(canonical));
         merged++;
       }
+      // Hash collision with different content: keep both files untouched.
     }
 
     // --- 2. Re-encode passthrough textures, keep the smaller encode. ---
@@ -277,6 +281,12 @@ function stripExt(path: string): string {
   return path.replace(/\.png$/, "");
 }
 
+function sameBytes(a: Uint8Array | undefined, b: Uint8Array): boolean {
+  if (a === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /**
  * Bedrock texture roots the client loads by path convention (vanilla overrides).
  * Files here are legitimately absent from every JSON, so they are never swept.
@@ -304,18 +314,42 @@ function isVanillaTexturePath(path: string): boolean {
 
 /**
  * Every texture path (without extension) referenced by any JSON in the pack.
- * A regex sweep over the raw text catches every reference form — item_texture
- * and terrain_texture values, attachable `textures` maps, flipbook_texture
- * entries — without having to know each schema. References omit the extension;
- * we normalize both sides by stripping `.png`.
+ * The JSON is parsed and only string values/keys are searched: a raw-text
+ * regex missed texture names containing characters outside
+ * `[A-Za-z0-9_\-./]` (spaces, `+`, `#`, non-ASCII) and could then sweep a
+ * file that was still referenced. Each string is still scanned for embedded
+ * `textures/...` substrings, because a few fields carry surrounding text.
+ * Unparsable JSON falls back to the raw regex.
  */
 function collectReferencedTextures(ctx: ConversionContext): Set<string> {
   const referenced = new Set<string>();
   const re = /textures\/[A-Za-z0-9_\-./]+/g;
+  const scanString = (s: string): void => {
+    const trimmed = s.trim();
+    if (trimmed.startsWith("textures/") && !/\s/.test(trimmed)) referenced.add(stripExt(trimmed));
+    for (const match of s.matchAll(re)) referenced.add(stripExt(match[0]));
+  };
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") {
+      scanString(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+    } else if (value !== null && typeof value === "object") {
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        scanString(key);
+        walk(val);
+      }
+    }
+  };
   for (const path of ctx.bedrock.list({ suffix: ".json" })) {
     const text = ctx.bedrock.readText(path);
     if (text === undefined) continue;
-    for (const match of text.matchAll(re)) referenced.add(stripExt(match[0]));
+    const value = parseLenientJson(text);
+    if (value === undefined) {
+      for (const match of text.matchAll(re)) referenced.add(stripExt(match[0]));
+      continue;
+    }
+    walk(value);
   }
   return referenced;
 }
@@ -323,14 +357,35 @@ function collectReferencedTextures(ctx: ConversionContext): Set<string> {
 /** Every .ogg path referenced by sound_definitions.json (with extension). */
 function collectReferencedSounds(ctx: ConversionContext): Set<string> {
   const referenced = new Set<string>();
+  const re = /sounds\/[A-Za-z0-9_\-./]+/g;
+  const scanString = (s: string): void => {
+    const trimmed = s.trim();
+    if (trimmed.startsWith("sounds/") && !/\s/.test(trimmed)) referenced.add(trimmed + ".ogg");
+    for (const match of s.matchAll(re)) referenced.add(match[0] + ".ogg");
+  };
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") {
+      scanString(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+    } else if (value !== null && typeof value === "object") {
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        scanString(key);
+        walk(val);
+      }
+    }
+  };
   for (const path of ctx.bedrock.list({ suffix: ".json" })) {
     if (!path.includes("sound")) continue;
     const text = ctx.bedrock.readText(path);
     if (text === undefined) continue;
     // sound_definitions.json stores paths as "sounds/ns/path" (no .ogg extension).
-    for (const match of text.matchAll(/sounds\/[A-Za-z0-9_\-./]+/g)) {
-      referenced.add(match[0] + ".ogg");
+    const value = parseLenientJson(text);
+    if (value === undefined) {
+      for (const match of text.matchAll(re)) referenced.add(match[0] + ".ogg");
+      continue;
     }
+    walk(value);
   }
   return referenced;
 }
@@ -357,9 +412,17 @@ function rewriteStrings(value: unknown, rewrites: Map<string, string>): unknown 
     return value.map((v) => rewriteStrings(v, rewrites));
   }
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    // Null prototype + defineProperty so a literal "__proto__" key survives
+    // the round-trip as an ordinary data property instead of being dropped
+    // (or, with plain assignment, replacing the object's prototype).
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = rewriteStrings(v, rewrites);
+      Object.defineProperty(out, k, {
+        value: rewriteStrings(v, rewrites),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }

@@ -1,3 +1,5 @@
+import { isCleanRelativePath } from "./pathSafe.js";
+
 /**
  * Minimal in-memory virtual filesystem. Paths are forward-slash, no leading slash.
  * Used for both the parsed Java pack and the Bedrock pack being built, so the
@@ -42,6 +44,11 @@ export class VirtualFs {
 
   write(path: string, data: Uint8Array): void {
     const key = VirtualFs.normalize(path);
+    // Every path that enters the pack has to be a clean relative path — the
+    // emitted archive is extracted by third-party tools that trust entry
+    // names, so a `..` segment (or absolute/control-char name) must fail here
+    // rather than ship in a `.mcpack` (R-03/R-15).
+    if (!isCleanRelativePath(key)) throw new Error(`unsafe pack path: ${JSON.stringify(path)}`);
     // Only a NEW key changes the sorted path set. Stages routinely overwrite
     // paths they just enumerated (the optimizer re-encoding textures in place),
     // and invalidating there forced a full re-sort of every path in the pack on

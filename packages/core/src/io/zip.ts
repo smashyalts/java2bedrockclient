@@ -36,12 +36,21 @@ export interface WriteZipOptions {
   /** Entry mtime, Unix seconds (default now). Clamped to the DOS epoch, 1980. */
   mtime?: number;
   /**
-   * Also try pako's deflate (a port of zlib) on every entry and keep whichever
-   * of the two is smaller. Measured on real packs it beats fflate by 2-5% on
-   * JSON and lang files, for about 2-3x the zip time — the max-compression
-   * trade.
+   * Also try pako's deflate (a port of zlib) on text entries (JSON, lang,
+   * mcmeta, yml/txt-like) and keep whichever of the two is smaller. Measured
+   * on real packs it beats fflate by 2-5% on JSON and lang files; on PNG and
+   * OGG it gains nothing (their deflate is already near-optimal), so the
+   * expensive second pass is skipped there.
    */
   maxCompression?: boolean;
+}
+
+const TEXT_EXTENSIONS = [".json", ".lang", ".mcmeta", ".txt", ".yml", ".yaml", ".properties", ".cfg", ".toml", ".xml"];
+
+/** Entries where zlib's deflate can still beat fflate: small text, not media. */
+function isTextEntry(path: string): boolean {
+  const lower = path.toLowerCase();
+  return TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 /**
@@ -70,10 +79,15 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
   for (const path of vfs.list()) {
     const data = vfs.read(path)!;
     const name = encoder.encode(path);
+    // ZIP stores the name length as a uint16; a longer name would silently wrap
+    // and emit a corrupt archive (the read side could not open it).
+    if (name.length > 0xffff) throw new Error(`zip entry name too long (${name.length} bytes): ${path.slice(0, 80)}…`);
     let body: Uint8Array = data;
     let method = 0;
     const candidates = [deflateSync(data, { level: 9 })];
-    if (options.maxCompression) candidates.push(pakoDeflateRaw(data, { level: 9, memLevel: 9 }));
+    if (options.maxCompression && isTextEntry(path)) {
+      candidates.push(pakoDeflateRaw(data, { level: 9, memLevel: 9 }));
+    }
     for (const c of candidates) {
       if (c.length < body.length) {
         body = c;

@@ -15,6 +15,9 @@ Everything runs client-side (Web Worker) — files never leave your PC. Static-h
 | Feature | Status |
 | --- | --- |
 | Vanilla texture retextures (blocks/items/entity/armor/environment) | ✅ rename table + parity-name passthrough |
+| Custom blocks (vanilla mechanic blockstates — `variants` and `multipart`) | ✅ Geyser block mappings v1 with full state overrides |
+| Furniture / display-entity items (Oraxen/Nexo/ItemsAdder configs) | ✅ GeyserDisplayEntity mappings + config YAML |
+| ModelEngine / MythicMobs `.bbmodel` blueprints | ✅ `modelengine_input.zip` for the GeyserModelEngine extension |
 | Legacy custom items (`custom_model_data` overrides, 1.14+) | ✅ v2 `legacy` mappings |
 | Modern item definitions (`assets/<ns>/items/*.json`, 1.21.4+) | ✅ v2 `definition` mappings incl. condition/range_dispatch/select predicates |
 | 2D sprites (generated/handheld, multi-layer) | ✅ composited icons + `item_texture.json` |
@@ -23,10 +26,11 @@ Everything runs client-side (Web Worker) — files never leave your PC. Static-h
 | Elytra wings layers | ✅ elytra attachable |
 | Animated textures (`.png.mcmeta` flipbooks) | ✅ blocks via `flipbook_textures.json`; item icons cropped to first frame (Bedrock limit) |
 | Custom sounds (`sounds.json` + ogg) | ✅ `sound_definitions.json` |
-| Languages | ✅ `texts/*.lang` |
+| Languages | ✅ `texts/*.lang`; Java vanilla keys are also written under their verified Bedrock key (`item.*.name`, `tile.*.name`) |
 | Bitmap fonts (PUA glyphs) | ✅ `font/glyph_XX.png` sheets |
 | Paintings | ✅ stitched `kz.png` atlas |
 | Core shaders, custom GUI, TTF fonts, `builtin/entity` items | ❌ reported as skipped (no Bedrock equivalent) |
+| Vanilla `textures/particle/*` retextures | ❌ reported as skipped — Bedrock's particles.png uses a different atlas layout; shipping a correct partial atlas would require embedding Mojang's base atlas, so this stays unsupported rather than approximated |
 
 ## Usage
 
@@ -37,7 +41,7 @@ pnpm test       # core conversion tests
 pnpm build      # production build (apps/web/dist — deployable to any static host)
 ```
 
-Server setup: drop the `.mcpack` into Geyser's `packs/` folder and `geyser_mappings.json` into `custom_mappings/`, then restart.
+Server setup: drop the `.mcpack` into Geyser's `packs/` folder and `geyser_mappings.json` (plus `geyser_blocks.json` if present) into `custom_mappings/`, then restart. Furniture also needs the GeyserDisplayEntity extension: its jar in `extensions/`, the generated `geyserdisplayentity_config.yml` as `extensions/geyserdisplayentity/config.yml`, and `geyser_displayentity_mappings.yml` in `extensions/geyserdisplayentity/Mappings/`. The UI's setup guide and the Onboarding card show all of these paths.
 
 ## HTTP API (self-hosted, no GUI)
 
@@ -60,7 +64,11 @@ curl -X POST "http://localhost:3000/convert?packName=mypack" \
   -o mypack_bedrock.zip
 ```
 
-Response is a zip containing `<packName>.mcpack`, `geyser_mappings.json`, `geyser_blocks.json`, and `report.json`. Query params: `packName`, `attachableMaterial`, `modernBaseItem`, `maxAnimationFrames`. Env: `PORT`, `MAX_UPLOAD_BYTES`. Note: the hosted GitHub Pages site is browser-only — the API must be run on your own machine/server.
+Response is a zip containing `<packName>.mcpack`, `geyser_mappings.json`, `geyser_blocks.json`, `geyser_displayentity_mappings.yml`, `geyserdisplayentity_config.yml`, `modelengine_input.zip` (when applicable) and `report.json`. Query params: `packName`, `attachableMaterial`, `modernBaseItem`, `maxAnimationFrames`, `optimizePack`, `maxCompression`, `animate2dHeldItems`. Note: the hosted GitHub Pages site is browser-only — the API must be run on your own machine/server.
+
+**Isolation, queue and limits:** each conversion runs in a separate child process (never on the API event loop), with a bounded queue (`CONVERT_QUEUE_MAX`, default 8 → `503` when full), a wall-clock timeout (`CONVERT_TIMEOUT_MS`, default 180000 → `504`, the child is killed), a per-worker V8 heap cap (`CONVERT_MEMORY_MB`, default 1536) and up to `CONVERT_CONCURRENCY` (default 1) workers. Env: `PORT`, `HOST` (default `127.0.0.1`), `MAX_UPLOAD_BYTES` (default 512 MB), `CORS_ORIGIN` (unset = no CORS headers; set to one exact origin to allow browser tools). Multipart accepts one `pack` plus up to 16 `config` zips; oversized bodies return `413`. Hosted GitHub Pages cannot reach the API — run it locally.
+
+**Resource limits enforced in the converter (browser and API):** archive members must be clean relative paths (`..`, absolute/drive paths and control characters are rejected and reported as `ingest` errors); decompression is bounded (256 MB per zip entry, 1 GiB per archive, 200k entries, 1 GiB for `.tar.gz`, 16 MB per embedded `.bbmodel` texture); PNGs are capped at 16384 px per side / 32 Mpx with IDAT streams validated against their scanline size before decoding; generated atlases are capped at 4096×4096 and downscale (with an `approximated` report note) when a model's textures exceed it.
 
 ## Repo layout
 

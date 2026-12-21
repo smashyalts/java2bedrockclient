@@ -1,11 +1,16 @@
-import { blit, createImage, type RgbaImage } from "./png.js";
+import { blit, createImage, scaleNearest, type RgbaImage } from "./png.js";
 import { timeOp } from "../report/timings.js";
+
+/** Bedrock rejects textures with a side longer than this (and so do we). */
+export const MAX_ATLAS_DIM = 4096;
+/** Hard pixel ceiling for one atlas (16.7 Mpx ≈ 64 MB RGBA). */
+export const MAX_ATLAS_PIXELS = 4096 * 4096;
 
 export interface AtlasPlacement {
   /** Pixel offset of this texture's tile in the atlas. */
   x: number;
   y: number;
-  /** Original texture size in pixels. */
+  /** Texture size in atlas pixels (scaled down from the source when needed). */
   width: number;
   height: number;
 }
@@ -13,6 +18,12 @@ export interface AtlasPlacement {
 export interface Atlas {
   image: RgbaImage;
   placements: Map<string, AtlasPlacement>;
+  /**
+   * Set when the source tiles had to be downscaled to stay inside Bedrock's
+   * 4096px / 16.7 Mpx limits. Geometry UVs are built from the placements, so
+   * they follow the scaled tiles automatically; the caller reports the loss.
+   */
+  downscaled?: { factor: number; originalWidth: number; originalHeight: number };
 }
 
 /**
@@ -27,15 +38,25 @@ export interface Atlas {
  * layout is byte-identical to the old max-tile grid. Placements are keyed by id,
  * so packing order never affects geometry UVs; the order is deterministic
  * (height desc, stable) so every animation frame stitches the same way.
+ *
+ * Dimension cap (R-06): an atlas wider/taller than 4096px fails to load on
+ * Bedrock and a handful of 4096² textures would allocate hundreds of MB. When
+ * the layout overflows, every tile is downscaled by one uniform factor (so
+ * relative sizes and UV mapping stay intact) and re-packed. Geometry UVs derive
+ * from the returned placements, so they track the scaled sizes.
  */
 export function buildAtlas(textures: Map<string, RgbaImage>): Atlas {
   return timeOp("atlas.build", () => buildAtlasUntimed(textures));
 }
 
-function buildAtlasUntimed(textures: Map<string, RgbaImage>): Atlas {
-  const ids = [...textures.keys()];
-  if (ids.length === 0) throw new Error("atlas needs at least one texture");
+interface Layout {
+  placements: Map<string, AtlasPlacement>;
+  atlasW: number;
+  atlasH: number;
+}
 
+function shelfLayout(textures: Map<string, RgbaImage>): Layout {
+  const ids = [...textures.keys()];
   const maxW = Math.max(...[...textures.values()].map((t) => t.width));
   // Row width matches a square grid of the widest tile — for uniform tiles this
   // reproduces the old columns×maxW layout exactly.
@@ -61,11 +82,60 @@ function buildAtlasUntimed(textures: Map<string, RgbaImage>): Atlas {
     shelfH = Math.max(shelfH, tex.height);
     atlasW = Math.max(atlasW, x);
   }
-  const atlasH = y + shelfH;
-
-  const image = createImage(atlasW, atlasH);
-  for (const [id, p] of placements) blit(image, textures.get(id)!, p.x, p.y);
-
-  return { image, placements };
+  return { placements, atlasW, atlasH: y + shelfH };
 }
 
+function fitsCaps(layout: Layout): boolean {
+  return (
+    layout.atlasW <= MAX_ATLAS_DIM &&
+    layout.atlasH <= MAX_ATLAS_DIM &&
+    layout.atlasW * layout.atlasH <= MAX_ATLAS_PIXELS
+  );
+}
+
+function buildAtlasUntimed(textures: Map<string, RgbaImage>): Atlas {
+  if (textures.size === 0) throw new Error("atlas needs at least one texture");
+
+  let tiles = textures;
+  let layout = shelfLayout(tiles);
+  let factor = 1;
+  if (!fitsCaps(layout)) {
+    const originalWidth = layout.atlasW;
+    const originalHeight = layout.atlasH;
+    for (let attempt = 0; attempt < 16 && !fitsCaps(layout); attempt++) {
+      // One step towards satisfying all three caps (width, height, pixels),
+      // with a small margin so integer rounding of tile sizes doesn't leave the
+      // re-packed layout a pixel or two over the limit.
+      const dimScale = Math.min(
+        MAX_ATLAS_DIM / layout.atlasW,
+        MAX_ATLAS_DIM / layout.atlasH,
+        Math.sqrt(MAX_ATLAS_PIXELS / (layout.atlasW * layout.atlasH)),
+      );
+      factor *= Math.min(0.95, dimScale * 0.97);
+      const scaled = new Map<string, RgbaImage>();
+      for (const [id, tex] of textures) {
+        const w = Math.max(1, Math.floor(tex.width * factor));
+        const h = Math.max(1, Math.floor(tex.height * factor));
+        scaled.set(id, w === tex.width && h === tex.height ? tex : scaleNearest(tex, w, h));
+      }
+      tiles = scaled;
+      layout = shelfLayout(tiles);
+    }
+    if (!fitsCaps(layout)) {
+      throw new Error(
+        `atlas of ${textures.size} textures cannot fit in ${MAX_ATLAS_DIM}x${MAX_ATLAS_DIM} even after downscaling (${layout.atlasW}x${layout.atlasH})`,
+      );
+    }
+    const image = createImage(layout.atlasW, layout.atlasH);
+    for (const [id, p] of layout.placements) blit(image, tiles.get(id)!, p.x, p.y);
+    return {
+      image,
+      placements: layout.placements,
+      downscaled: { factor, originalWidth, originalHeight },
+    };
+  }
+
+  const image = createImage(layout.atlasW, layout.atlasH);
+  for (const [id, p] of layout.placements) blit(image, textures.get(id)!, p.x, p.y);
+  return { image, placements: layout.placements };
+}

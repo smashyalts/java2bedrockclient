@@ -1,6 +1,48 @@
 import { useMemo, useState } from "react";
 import type { ConvertResult } from "@geyser-converter/core";
 import { buttonStyle } from "../App.js";
+import { GeyserFolderHelp, OUTPUT_DESTINATIONS } from "./Onboarding.js";
+
+/** Download button with the file's destination printed underneath its label. */
+function DownloadButton({
+  onClick,
+  label,
+  destination,
+  tone = "accent",
+}: {
+  onClick: () => void;
+  label: string;
+  destination?: string;
+  tone?: "primary" | "accent" | "warn" | "muted";
+}) {
+  const style: React.CSSProperties =
+    tone === "primary"
+      ? buttonStyle
+      : tone === "accent"
+        ? { ...buttonStyle, background: "var(--panel)", color: "var(--accent)", border: "1px solid var(--accent)" }
+        : tone === "warn"
+          ? { ...buttonStyle, background: "var(--panel)", color: "var(--warn)", border: "1px solid var(--warn)" }
+          : { ...buttonStyle, background: "transparent", color: "var(--muted)", border: "1px solid var(--border)" };
+  return (
+    <button onClick={onClick} style={{ ...style, textAlign: "center", lineHeight: 1.3 }}>
+      {label}
+      {destination !== undefined && (
+        <span
+          style={{
+            display: "block",
+            fontSize: 11,
+            fontWeight: 500,
+            opacity: 0.85,
+            marginTop: 3,
+            whiteSpace: "normal",
+          }}
+        >
+          → {destination}
+        </span>
+      )}
+    </button>
+  );
+}
 
 function download(name: string, data: Uint8Array | string, mime: string) {
   const blob =
@@ -54,61 +96,61 @@ export function ResultView({
         }}
       >
         <h2 style={{ marginTop: 0 }}>Conversion complete</h2>
+        <p style={{ color: "var(--muted)", fontSize: 13, marginTop: -6, marginBottom: 14 }}>
+          Download the files you need — each button says where the file goes. The setup guide below
+          walks through it step by step.
+        </p>
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-          <button
-            style={buttonStyle}
+          <DownloadButton
             onClick={() => download(`${packName}.mcpack`, result.mcpack, "application/zip")}
-          >
-            ⬇ {packName}.mcpack
-          </button>
+            label={`⬇ ${packName}.mcpack`}
+            destination={OUTPUT_DESTINATIONS.mcpack}
+            tone="primary"
+          />
           {result.geyserMappings !== undefined && (
-            <button
-              style={{ ...buttonStyle, background: "var(--panel)", color: "var(--accent)", border: "1px solid var(--accent)" }}
+            <DownloadButton
               onClick={() => download("geyser_mappings.json", result.geyserMappings!, "application/json")}
-            >
-              ⬇ geyser_mappings.json
-            </button>
+              label="⬇ geyser_mappings.json"
+              destination={OUTPUT_DESTINATIONS.mappings}
+            />
           )}
           {result.geyserBlockMappings !== undefined && (
-            <button
-              style={{ ...buttonStyle, background: "var(--panel)", color: "var(--accent)", border: "1px solid var(--accent)" }}
+            <DownloadButton
               onClick={() => download("geyser_blocks.json", result.geyserBlockMappings!, "application/json")}
-            >
-              ⬇ geyser_blocks.json
-            </button>
+              label="⬇ geyser_blocks.json"
+              destination={OUTPUT_DESTINATIONS.blocks}
+            />
           )}
           {result.displayEntityMappings !== undefined && (
-            <button
-              style={{ ...buttonStyle, background: "var(--panel)", color: "var(--accent)", border: "1px solid var(--accent)" }}
+            <DownloadButton
               onClick={() => download("geyser_displayentity_mappings.yml", result.displayEntityMappings!, "text/yaml")}
-            >
-              ⬇ furniture mappings.yml
-            </button>
+              label="⬇ furniture mappings.yml"
+              destination={OUTPUT_DESTINATIONS.furnitureMappings}
+            />
           )}
           {result.displayEntityConfig !== undefined && (
-            <button
-              style={{ ...buttonStyle, background: "var(--panel)", color: "var(--warn)", border: "1px solid var(--warn)" }}
+            <DownloadButton
               onClick={() => download("geyserdisplayentity_config.yml", result.displayEntityConfig!, "text/yaml")}
-            >
-              ⬇ furniture config.yml (seats furniture)
-            </button>
+              label="⬇ furniture config.yml (seats furniture)"
+              destination={OUTPUT_DESTINATIONS.furnitureConfig}
+              tone="warn"
+            />
           )}
           {result.modelEngineInput !== undefined && (
-            <button
-              style={{ ...buttonStyle, background: "var(--panel)", color: "var(--accent)", border: "1px solid var(--accent)" }}
+            <DownloadButton
               onClick={() => download("modelengine_input.zip", result.modelEngineInput!, "application/zip")}
-            >
-              ⬇ ModelEngine models (input.zip)
-            </button>
+              label="⬇ ModelEngine models (input.zip)"
+              destination={OUTPUT_DESTINATIONS.modelEngine}
+            />
           )}
-          <button
-            style={{ ...buttonStyle, background: "var(--panel)", color: "var(--text)", border: "1px solid var(--border)" }}
+          <DownloadButton
             onClick={() =>
               download("conversion_report.json", JSON.stringify(result.report, null, 2), "application/json")
             }
-          >
-            ⬇ report.json
-          </button>
+            label="⬇ report.json"
+            destination={OUTPUT_DESTINATIONS.report}
+            tone="muted"
+          />
           <button
             style={{ ...buttonStyle, background: "transparent", color: "var(--muted)", border: "1px solid var(--border)" }}
             onClick={onReset}
@@ -379,6 +421,7 @@ function SetupGuide({ result }: { result: ConvertResult }) {
           </div>
         ))}
       </div>
+      <GeyserFolderHelp />
     </div>
   );
 }

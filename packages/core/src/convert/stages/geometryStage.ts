@@ -14,6 +14,8 @@ import { parseScaleMagnitude, type FurnitureTransform } from "../../java/configS
 import { frameTicks } from "../../java/mcmeta.js";
 import { fastHash } from "../../util/hash.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
+import { uniqueGeneratedName } from "../../util/generatedName.js";
+import { own } from "../../util/own.js";
 import type { JavaElement, JavaFaceName } from "../../java/model.js";
 import type { ResolvedModel } from "../../resolve/modelResolver.js";
 import { inferHostItemFromModel } from "../../resolve/modelResolver.js";
@@ -132,7 +134,10 @@ function loadTextureUncached(ctx: ConversionContext, textureId: string): LoadedT
   }
 
   const baseTime = frameTicks(meta.animation.frametime);
-  const entries = (meta.animation.frames ?? strip.map((_, i) => i)).map((f) => {
+  // Cap the frame list before mapping: a crafted .png.mcmeta with a huge
+  // `frames` array would otherwise expand into unbounded images below.
+  const rawEntries = meta.animation.frames ?? strip.map((_, i) => i);
+  const entries = rawEntries.slice(0, MAX_MCMA_FRAMES).map((f) => {
     if (typeof f === "number") return { index: f, ticks: baseTime };
     return { index: f.index, ticks: frameTicks(f.time ?? baseTime) };
   });
@@ -143,10 +148,10 @@ function loadTextureUncached(ctx: ConversionContext, textureId: string): LoadedT
   // dedupe + the frame-cap option keep pack size in check.)
   if (meta.animation.interpolate === true) {
     const frames: RgbaImage[] = [];
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < entries.length && frames.length < MAX_MCMA_FRAMES; i++) {
       const cur = strip[Math.min(entries[i]!.index, strip.length - 1)]!;
       const next = strip[Math.min(entries[(i + 1) % entries.length]!.index, strip.length - 1)]!;
-      for (let s = 0; s < entries[i]!.ticks; s++) {
+      for (let s = 0; s < entries[i]!.ticks && frames.length < MAX_MCMA_FRAMES; s++) {
         const t = s / entries[i]!.ticks;
         frames.push(t === 0 ? cur : blendImages(cur, next, t));
       }
@@ -159,7 +164,7 @@ function loadTextureUncached(ctx: ConversionContext, textureId: string): LoadedT
   const frames: RgbaImage[] = [];
   for (const e of entries) {
     const img = strip[Math.min(e.index, strip.length - 1)]!;
-    for (let r = 0; r < e.ticks / unit; r++) frames.push(img);
+    for (let r = 0; r < e.ticks / unit && frames.length < MAX_MCMA_FRAMES; r++) frames.push(img);
   }
   return { frames, frametime: unit };
 }
@@ -179,6 +184,9 @@ const ENCODE_POOL_THRESHOLD = 24;
 
 /** Queued RGBA pixels that trigger an encode flush (~128 MB of RGBA). */
 const ENCODE_FLUSH_PIXELS = 32 * 1024 * 1024;
+
+/** Hard cap on source/expanded flipbook frames read from one .png.mcmeta. */
+const MAX_MCMA_FRAMES = 4096;
 
 /**
  * Path budget for the model name (see {@link fitPathName}). Only the texture
@@ -313,19 +321,30 @@ function convertModel(
     animated.map((t) => t.frames.length * t.frametime).reduce(lcm, 1),
   );
   const fullSlots = Math.ceil(durationTicks / unit);
-  // 0 = unlimited: keep the full animation (default).
-  const frameCap = ctx.options.maxAnimationFrames > 0 ? ctx.options.maxAnimationFrames : fullSlots;
+  // 0 = unlimited (keep the full animation, default) — but never more than a
+  // hard safety ceiling: the loop below bakes one RGBA atlas per timeline slot,
+  // so a crafted mcmeta (huge frame counts / frame times) could otherwise ask
+  // for an unbounded number of images. 2000 slots is far beyond real packs.
+  const HARD_TIMELINE_CAP = 2000;
+  const frameCap =
+    ctx.options.maxAnimationFrames > 0
+      ? ctx.options.maxAnimationFrames
+      : Math.min(fullSlots, HARD_TIMELINE_CAP);
   const timelineFrames = Math.min(fullSlots, frameCap);
   const maxSourceFrames = fullSlots; // for the subsample report note
   // fps for the render controller; compensates when the timeline is subsampled.
   const fps = (timelineFrames * 20) / durationTicks;
 
   // Name every generated file after the model, short enough that its atlas
-  // texture path stays under the Bedrock limit.
-  const name = fitPathName(safeName(modelId), ATLAS_TEXTURE_RESERVED);
+  // texture path stays under the Bedrock limit. The registry makes the name
+  // unique across models that sanitise identically (`ruby-sword` vs
+  // `ruby_sword`): otherwise the second model overwrites the first's geometry,
+  // atlas, animation and icon while both mappings point at the survivor (R-04).
+  const name = uniqueGeneratedName(ctx.generatedNames, "model", modelId, ATLAS_TEXTURE_RESERVED);
 
   const framePaths: string[] = [];
   let atlas!: ReturnType<typeof buildAtlas>;
+  let atlasDownscale: ReturnType<typeof buildAtlas>["downscaled"];
   // Two-level dedup, cheapest first:
   //  1. selection key (which source frame each texture sits on) — a perfect
   //     within-model key, so consecutive timeline slots that resolve to the
@@ -354,7 +373,10 @@ function convertModel(
 
     const frameAtlas = buildAtlas(frameImages);
     alphaBleed(frameAtlas.image);
-    if (f === 0) atlas = frameAtlas;
+    if (f === 0) {
+      atlas = frameAtlas;
+      atlasDownscale = frameAtlas.downscaled;
+    }
 
     // Key on the dimensions too: two atlases can hold identical bytes at
     // different shapes (a 2x8 and a 4x4 of the same flat colour), and the
@@ -550,6 +572,11 @@ function convertModel(
     fitFilePath("animations/geyser_custom/", name, ".animation.json"),
     ...[...attachableIds].map(attachablePath),
   ];
+  if (atlasDownscale !== undefined) {
+    outputs.push(
+      `atlas downscaled ×${atlasDownscale.factor.toFixed(3)} (${atlasDownscale.originalWidth}x${atlasDownscale.originalHeight} → ${atlas.image.width}x${atlas.image.height}) to fit Bedrock's 4096px limit`,
+    );
+  }
   if (timelineFrames > 1) {
     const note =
       timelineFrames < maxSourceFrames
@@ -559,8 +586,12 @@ function convertModel(
       ...outputs,
       `animated: ${timelineFrames} frames @ ${fps.toFixed(1)} fps via render controller${note}`,
     ]);
-  } else if (geo.usedUvRotation) {
-    ctx.report.approximated("items-3d", modelId, "face UV rotation used — requires Bedrock 1.21+ client", outputs);
+  } else if (geo.usedUvRotation || atlasDownscale !== undefined) {
+    const reason =
+      atlasDownscale !== undefined
+        ? "atlas textures downscaled to fit Bedrock's 4096px limit — model renders at reduced texture resolution"
+        : "face UV rotation used — requires Bedrock 1.21+ client";
+    ctx.report.approximated("items-3d", modelId, reason, outputs);
   } else {
     ctx.report.converted("items-3d", modelId, outputs);
   }
@@ -661,7 +692,9 @@ function pickIcon(
 
   // Optional pack-provided icon overrides: sprites.json at pack root mapping
   // model id → texture resource location (same convention as java2bedrock).
-  const override = spritesJson[modelId];
+  // Own-property lookup: a model id like "constructor" must not resolve to
+  // Object.prototype's constructor and be read as a texture path (R-09).
+  const override = own(spritesJson, modelId);
   let image: RgbaImage | undefined;
   if (override !== undefined) {
     const bytes = ctx.java.read(ctx.java.assetPath("textures", override, ".png"));

@@ -58,9 +58,27 @@ export interface GeometryBuild {
   boneTextures: Map<string, Set<number>>;
 }
 
-export function bbmodelToGeometry(model: BbModel, identifier: string): GeometryBuild {
+export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: string[]): GeometryBuild {
   const resW = model.resolution?.width && model.resolution.width > 0 ? model.resolution.width : 16;
   const resH = model.resolution?.height && model.resolution.height > 0 ? model.resolution.height : 16;
+
+  // Conversion-fidelity notes: the blueprint is full of things a Bedrock cube
+  // geometry cannot express, and dropping them silently made the report claim
+  // a clean conversion while the mob lost pieces.
+  const allElements = model.elements ?? [];
+  const nonCube = allElements.filter((el) => !isCube(el)).length;
+  let faceRotations = 0;
+  for (const el of allElements) {
+    for (const face of Object.values(el.faces ?? {})) {
+      if (typeof face?.rotation === "number" && face.rotation !== 0) faceRotations++;
+    }
+  }
+  if (nonCube > 0) {
+    notes?.push(`${nonCube} non-cube element(s) (mesh/locator) skipped — only cubes are convertible`);
+  }
+  if (faceRotations > 0) {
+    notes?.push(`${faceRotations} rotated face UV(s) ignored — Bedrock cube faces are axis-aligned`);
+  }
 
   const elementsById = new Map<string, BbElement>();
   for (const el of model.elements ?? []) elementsById.set(el.uuid, el);

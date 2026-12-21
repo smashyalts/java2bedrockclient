@@ -118,6 +118,13 @@ function legacyOverridePredicates(
   const firework = predicate["firework"];
   if (firework !== undefined && firework !== 0) {
     extraPredicates.push({ type: "match", property: "charge_type", value: "rocket" });
+  } else if (firework === 0) {
+    // Java's "not a firework" (uncharged) state cannot be expressed as a
+    // positive match predicate in the v2 format.
+    out.unsupported.push({
+      origin,
+      reason: `"firework: 0" (crossbow without a firework) can't be expressed as a Geyser match predicate — model used for every charge state`,
+    });
   } else if (charged !== undefined && charged !== 0) {
     extraPredicates.push({ type: "match", property: "charge_type", value: "arrow" });
   } else if (charged === 0) {
@@ -130,6 +137,13 @@ function legacyOverridePredicates(
   }
   for (const [key, value] of Object.entries(predicate)) {
     if (key === "custom_model_data" || key === "charged" || key === "firework") continue;
+    // Predicate values are numbers in the Java format; a string like "0" or
+    // "false" used to slip through the `!== 0` coercion and flip the test
+    // ("0" !== 0 is true, so `damaged: "0"` emitted `damaged: true`).
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      out.unsupported.push({ origin, reason: `non-numeric predicate "${key}: ${String(value)}" ignored` });
+      continue;
+    }
     if (key === "damaged" || key === "broken") {
       extraPredicates.push({ type: "condition", property: key, expected: value !== 0 });
     } else if (key === "damage") {
@@ -151,20 +165,29 @@ function legacyOverridePredicates(
  * Geyser property name; anything absent cannot be expressed and falls back to
  * the item's default look.
  */
-const GEYSER_CONDITIONS: Record<string, string> = {
+/**
+ * Null-prototype dictionary: the keys are Java property names read from pack
+ * JSON, so `property: "constructor"` / `"toString"` must read back undefined
+ * rather than an Object.prototype function (R-09).
+ */
+function dict<T>(entries: Record<string, T>): Record<string, T> {
+  return Object.assign(Object.create(null) as Record<string, T>, entries);
+}
+
+const GEYSER_CONDITIONS: Record<string, string> = dict({
   broken: "broken",
   damaged: "damaged",
   custom_model_data: "custom_model_data",
   has_component: "has_component",
   "fishing_rod/cast": "fishing_rod_cast",
-};
+});
 
-const GEYSER_MATCH_PROPERTIES: Record<string, string> = {
+const GEYSER_MATCH_PROPERTIES: Record<string, string> = dict({
   charge_type: "charge_type",
   trim_material: "trim_material",
   context_dimension: "context_dimension",
   custom_model_data: "custom_model_data",
-};
+});
 
 /**
  * Values Geyser accepts for a match property whose value is an enum rather than
@@ -185,12 +208,12 @@ const GEYSER_MATCH_VALUES: Record<string, Set<string>> = {
  * the fallback model — deliberately absent rather than mapped to a name Geyser
  * would reject.
  */
-const GEYSER_RANGE_PROPERTIES: Record<string, string> = {
+const GEYSER_RANGE_PROPERTIES: Record<string, string> = dict({
   damage: "damage",
   count: "count",
   custom_model_data: "custom_model_data",
   "bundle/fullness": "bundle_fullness",
-};
+});
 
 interface ItemModelNode {
   type?: string;

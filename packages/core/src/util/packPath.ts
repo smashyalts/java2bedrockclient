@@ -13,7 +13,7 @@ import { fastHashString } from "./hash.js";
 export const MAX_PACK_PATH = 79;
 
 /** Hex characters of name hash appended when a name has to be cut. */
-const HASH_CHARS = 8;
+const HASH_CHARS = 16;
 
 /**
  * Shorten a generated name so `reserved + name` stays under

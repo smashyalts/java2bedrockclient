@@ -30,24 +30,33 @@ export function bbmodelToAnimations(
   model: BbModel,
   modelId: string,
   boneNames: Map<string, string>,
+  notes?: string[],
 ): BedrockAnimations | undefined {
   const anims = model.animations ?? [];
   if (anims.length === 0) return undefined;
 
   const animations: Record<string, BedrockAnimation> = {};
+  let multiPoint = 0;
+  let nonLinear = 0;
+  let loopModes = 0;
+  let droppedChannels = 0;
   for (const anim of anims) {
+    if (anim.loop === "once" || anim.loop === "hold") loopModes++;
     const bones: Record<string, BedrockBoneChannels> = {};
     for (const [boneUuid, animator] of Object.entries(anim.animators ?? {})) {
       const boneName = boneNames.get(boneUuid) ?? sanitize(animator.name);
       if (boneName === undefined) continue;
       const channels: BedrockBoneChannels = {};
       for (const kf of animator.keyframes ?? []) {
+        if ((kf.data_points?.length ?? 0) > 1) multiPoint++;
+        if (kf.interpolation !== undefined && kf.interpolation !== "linear") nonLinear++;
         const value = keyframeValue(kf);
         if (value === undefined) continue;
         const time = timeKey(kf.time);
         if (kf.channel === "rotation") (channels.rotation ??= {})[time] = value;
         else if (kf.channel === "position") (channels.position ??= {})[time] = value;
         else if (kf.channel === "scale") (channels.scale ??= {})[time] = value;
+        else droppedChannels++;
       }
       if (channels.rotation || channels.position || channels.scale) bones[boneName] = channels;
     }
@@ -64,6 +73,11 @@ export function bbmodelToAnimations(
       bones,
     };
   }
+
+  if (multiPoint > 0) notes?.push(`${multiPoint} keyframe(s) with multiple data points reduced to the first point`);
+  if (nonLinear > 0) notes?.push(`${nonLinear} keyframe(s) with non-linear interpolation played linearly`);
+  if (loopModes > 0) notes?.push(`${loopModes} animation(s) with loop mode once/hold exported as non-looping — play-once semantics may differ`);
+  if (droppedChannels > 0) notes?.push(`${droppedChannels} keyframe(s) on unsupported channels skipped`);
 
   if (Object.keys(animations).length === 0) return undefined;
   return { format_version: "1.8.0", animations };

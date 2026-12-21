@@ -16,7 +16,9 @@ interface JavaSoundEvent {
 export const soundsStage: PipelineStage = {
   name: "sounds",
   run(ctx: ConversionContext): void {
-    const definitions: Record<string, object> = {};
+    // Null prototype + defineProperty: an event literally named "__proto__"
+    // used to vanish (or replace the map's prototype) on assignment.
+    const definitions: Record<string, object> = Object.create(null) as Record<string, object>;
 
     for (const ns of ctx.java.namespaces()) {
       // Copy sound files.
@@ -35,29 +37,54 @@ export const soundsStage: PipelineStage = {
       if (soundsJson === undefined) continue;
 
       for (const [event, def] of Object.entries(soundsJson)) {
-        const eventId = ns === "minecraft" ? event : `${ns}:${event}`;
-        const sounds = (def.sounds ?? []).map((s) => {
-          const entry = typeof s === "string" ? { name: s } : s;
-          const loc = parseResourceLocation(entry.name, ns);
-          if (!ctx.java.has(`assets/${loc.namespace}/sounds/${loc.path}.ogg`)) {
-            ctx.report.approximated(
-              "sounds",
-              `assets/${ns}/sounds.json → ${eventId}`,
-              `references ${loc.namespace}:${loc.path} which is not in the pack (vanilla Java sound?) — will be silent on Bedrock`,
-            );
+        // Per-record isolation: one malformed event (null def, non-array
+        // sounds, non-string entry name) used to throw out of the stage and
+        // discard every already-collected sound definition (R-27).
+        try {
+          if (def === null || typeof def !== "object") {
+            ctx.report.error("sounds", `assets/${ns}/sounds.json → ${event}`, "sound event is not an object — skipped");
+            continue;
           }
-          return {
-            name: `sounds/${loc.namespace}/${loc.path}`,
-            ...(entry.volume !== undefined ? { volume: entry.volume } : {}),
-            ...(entry.pitch !== undefined ? { pitch: entry.pitch } : {}),
-            ...(entry.stream !== undefined ? { stream: entry.stream } : {}),
-          };
-        });
-        if (sounds.length === 0) continue;
-        definitions[eventId] = {
-          category: mapCategory(def.category),
-          sounds,
-        };
+          const rawSounds = def.sounds ?? [];
+          if (!Array.isArray(rawSounds)) {
+            ctx.report.error("sounds", `assets/${ns}/sounds.json → ${event}`, "\"sounds\" is not a list — skipped");
+            continue;
+          }
+          const eventId = ns === "minecraft" ? event : `${ns}:${event}`;
+          const sounds = rawSounds.map((s) => {
+            const entry = typeof s === "string" ? { name: s } : s;
+            if (entry === null || typeof entry !== "object" || typeof entry.name !== "string") {
+              ctx.report.approximated("sounds", `assets/${ns}/sounds.json → ${eventId}`, "sound entry without a name — skipped");
+              return undefined;
+            }
+            const loc = parseResourceLocation(entry.name, ns);
+            if (!ctx.java.has(`assets/${loc.namespace}/sounds/${loc.path}.ogg`)) {
+              ctx.report.approximated(
+                "sounds",
+                `assets/${ns}/sounds.json → ${eventId}`,
+                `references ${loc.namespace}:${loc.path} which is not in the pack (vanilla Java sound?) — will be silent on Bedrock`,
+              );
+            }
+            return {
+              name: `sounds/${loc.namespace}/${loc.path}`,
+              ...(entry.volume !== undefined ? { volume: entry.volume } : {}),
+              ...(entry.pitch !== undefined ? { pitch: entry.pitch } : {}),
+              ...(entry.stream !== undefined ? { stream: entry.stream } : {}),
+            };
+          }).filter((s): s is NonNullable<typeof s> => s !== undefined);
+          if (sounds.length === 0) continue;
+          Object.defineProperty(definitions, eventId, {
+            value: {
+              category: mapCategory(def.category),
+              sounds,
+            },
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } catch (err) {
+          ctx.report.error("sounds", `assets/${ns}/sounds.json → ${event}`, err instanceof Error ? err.message : String(err));
+        }
       }
       ctx.report.converted("sounds", `assets/${ns}/sounds.json`, ["sounds/sound_definitions.json"]);
     }

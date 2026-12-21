@@ -175,6 +175,8 @@ export interface ConversionContext {
   itemTextures: Map<string, { textures: string }>;
   /** terrain_texture.json entries for custom block textures. */
   terrainTextures: Map<string, { textures: string }>;
+  /** Java block texture id → terrain_texture.json key assigned by blocksStage. */
+  blockTextureKeys: Map<string, string>;
   geyserMappings: GeyserMappingsV2;
   /** Geyser custom blocks mappings (format_version 1), keyed by java block id. */
   geyserBlocks: Record<string, GeyserBlockDefinition>;
@@ -269,6 +271,12 @@ export interface ConversionContext {
    * it per conversion.
    */
   resolvedModels: Map<string, import("../resolve/modelResolver.js").ResolvedModel | undefined>;
+  /**
+   * Unique path-name registry per generated-file namespace ("icon", "model",
+   * "armor", …). Two pack names that sanitise to the same identifier get
+   * distinct suffixes instead of overwriting each other (R-04).
+   */
+  generatedNames: Map<string, import("../util/generatedName.js").GeneratedNames>;
 }
 
 export interface PendingGeometry {

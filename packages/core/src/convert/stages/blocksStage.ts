@@ -10,6 +10,7 @@ import { alphaBleed, decodeCached, decodeCachedForEdit, encodePng, firstFrame, t
 import { buildAtlas } from "../../image/atlas.js";
 import { safeName } from "./itemsStage.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
+import { uniqueGeneratedName } from "../../util/generatedName.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
 import type { JavaElement, JavaFaceName } from "../../java/model.js";
 
@@ -68,6 +69,47 @@ interface BlockstateFile {
   multipart?: unknown[];
 }
 
+/**
+ * Every legal value of every property of the mechanic blocks above, used to
+ * expand Java `multipart` blockstates (which describe states by conditions,
+ * not by full state keys) into the full state keys Geyser's registry expects.
+ */
+const MECHANIC_PROPERTY_VALUES: Record<string, Record<string, string[]>> = {
+  note_block: {
+    instrument: [
+      "harp", "basedrum", "snare", "hat", "bass", "flute", "bell", "guitar", "chime",
+      "xylophone", "iron_xylophone", "cow_bell", "didgeridoo", "bit", "banjo", "pling",
+      "zombie", "skeleton", "creeper", "dragon", "wither_skeleton", "piglin", "custom_head",
+    ],
+    note: Array.from({ length: 25 }, (_, i) => String(i)),
+    powered: ["true", "false"],
+  },
+  tripwire: {
+    attached: ["true", "false"], disarmed: ["true", "false"], east: ["true", "false"],
+    north: ["true", "false"], powered: ["true", "false"], south: ["true", "false"],
+    west: ["true", "false"],
+  },
+  mushroom_stem: boolSides(),
+  brown_mushroom_block: boolSides(),
+  red_mushroom_block: boolSides(),
+  cave_vines: { age: Array.from({ length: 26 }, (_, i) => String(i)), berries: ["true", "false"] },
+  cave_vines_plant: { berries: ["true", "false"] },
+  chorus_plant: boolSides(),
+  sugar_cane: { age: Array.from({ length: 16 }, (_, i) => String(i)) },
+};
+
+function boolSides(): Record<string, string[]> {
+  return {
+    down: ["true", "false"], east: ["true", "false"], north: ["true", "false"],
+    south: ["true", "false"], up: ["true", "false"], west: ["true", "false"],
+  };
+}
+
+interface MultipartPart {
+  when?: unknown;
+  variant: BlockstateVariant | undefined;
+}
+
 export const blocksStage: PipelineStage = {
   name: "blocks",
   run(ctx: ConversionContext): void {
@@ -77,7 +119,11 @@ export const blocksStage: PipelineStage = {
       if (state === undefined) continue;
       if (state.variants === undefined) {
         if (state.multipart !== undefined) {
-          ctx.report.skipped("blocks", path, "multipart blockstates are not yet supported");
+          try {
+            convertMultipart(ctx, block, path, state.multipart, properties);
+          } catch (err) {
+            ctx.report.error("blocks", path, err instanceof Error ? err.message : String(err));
+          }
         }
         continue;
       }
@@ -150,7 +196,10 @@ function convertBlockstates(
     }
     overrides[geyserStateKey] = def;
     if (base === undefined) {
-      base = { ...def, name: def.name ?? safeName(variant.model) };
+      // Geyser registers each custom block as geyser_custom:<name>; two
+      // mechanic blocks (note_block + tripwire) reusing one model would emit
+      // the same name and Geyser throws, discarding the second block entry.
+      base = { ...def, name: uniqueBlockName(ctx, def.name ?? safeName(variant.model)) };
       // A rotated variant's transformation must not become the block default.
       delete (base as unknown as Record<string, unknown>)["transformation"];
     }
@@ -165,6 +214,149 @@ function convertBlockstates(
     state_overrides: overrides,
   };
   ctx.report.converted("blocks", path, [`${converted} custom block state(s) mapped`]);
+}
+
+/** True when a Java multipart `when` condition matches a full block state. */
+function whenMatches(when: unknown, state: Record<string, string>): boolean {
+  if (when === undefined || when === null) return true;
+  if (Array.isArray(when)) return when.some((w) => whenMatches(w, state));
+  if (typeof when !== "object") return false;
+  const obj = when as Record<string, unknown>;
+  // Java's StatePredicate allows "OR"/"AND" keys alongside ordinary property
+  // conditions in the same object; every key must hold (they are ANDed).
+  for (const key of Object.keys(obj)) {
+    if (key === "OR") {
+      const list = Array.isArray(obj.OR) ? obj.OR : [obj.OR];
+      if (!list.some((w) => whenMatches(w, state))) return false;
+      continue;
+    }
+    if (key === "AND") {
+      const list = Array.isArray(obj.AND) ? obj.AND : [obj.AND];
+      if (!list.every((w) => whenMatches(w, state))) return false;
+      continue;
+    }
+    const actual = state[key];
+    if (actual === undefined) return false;
+    const raw = obj[key];
+    const expected = Array.isArray(raw) ? raw : [raw];
+    if (!expected.some((v) => String(v).toLowerCase() === actual)) return false;
+  }
+  return true;
+}
+
+/**
+ * Convert a `multipart` blockstate file. Java describes those as a list of
+ * `{ when, apply }` parts that combine per state; Bedrock's block mapping
+ * takes one definition per full state key. Every state of the mechanic block's
+ * property domain is enumerated, matched against the parts in order, and the
+ * first part whose model exists in the pack supplies that state's definition.
+ *
+ * A state with several matching parts renders all of them in Java and only
+ * the first here — reported as approximated so the difference is visible.
+ * States with no matching part are left uncovered (Bedrock falls back to the
+ * base definition, which is the first converted state).
+ */
+function convertMultipart(
+  ctx: ConversionContext,
+  block: string,
+  path: string,
+  multipart: unknown[],
+  properties: string[],
+): void {
+  const domain = MECHANIC_PROPERTY_VALUES[block];
+  if (domain === undefined) {
+    ctx.report.skipped("blocks", path, "multipart blockstate — no property domain known for this mechanic block");
+    return;
+  }
+  for (const property of properties) {
+    if (domain[property] === undefined) {
+      ctx.report.skipped("blocks", path, `multipart blockstate — no value domain known for ${block}.${property}`);
+      return;
+    }
+  }
+
+  const parts: MultipartPart[] = [];
+  for (const raw of multipart) {
+    if (raw === null || typeof raw !== "object") continue;
+    const obj = raw as Record<string, unknown>;
+    const applyRaw = obj["apply"];
+    const variant = Array.isArray(applyRaw) ? (applyRaw[0] as BlockstateVariant | undefined) : (applyRaw as BlockstateVariant | undefined);
+    if (variant !== undefined && variant !== null && typeof variant === "object" && typeof variant.model === "string") {
+      parts.push({ when: obj["when"], variant });
+    } else {
+      parts.push({ when: obj["when"], variant: undefined });
+    }
+  }
+  if (parts.length === 0) return;
+
+  const overrides: Record<string, Partial<GeyserBlockDefinition>> = {};
+  let base: GeyserBlockDefinition | undefined;
+  let converted = 0;
+  let ambiguous = 0;
+  const builtByModel = new Map<string, BuiltBlockDefinition | undefined>();
+
+  // Cartesian product of every property's values, in the properties order.
+  const stateKeys: string[] = [""];
+  for (const property of properties) {
+    const values = domain[property]!;
+    const next: string[] = [];
+    for (const prefix of stateKeys) {
+      for (const value of values) next.push(prefix === "" ? `${property}=${value}` : `${prefix},${property}=${value}`);
+    }
+    stateKeys.length = 0;
+    stateKeys.push(...next);
+  }
+
+  for (const stateKey of stateKeys) {
+    const state: Record<string, string> = {};
+    for (const pair of stateKey.split(",")) {
+      const eq = pair.indexOf("=");
+      state[pair.slice(0, eq)] = pair.slice(eq + 1);
+    }
+    const matching = parts.filter((part) => whenMatches(part.when, state) && part.variant !== undefined);
+    if (matching.length === 0) continue;
+    if (matching.length > 1) ambiguous++;
+    const variant = matching[0]!.variant!;
+    const loc = parseResourceLocation(variant.model);
+    if (!ctx.java.has(`assets/${loc.namespace}/models/${loc.path}.json`)) continue;
+    const resolved = resolveModel(ctx.java, variant.model, ctx.resolvedModels);
+    if (resolved === undefined) continue;
+    if (!builtByModel.has(variant.model)) {
+      builtByModel.set(variant.model, buildBlockDefinition(ctx, variant.model, resolved));
+    }
+    const built = builtByModel.get(variant.model);
+    if (built === undefined) continue;
+    const def: BuiltBlockDefinition = { ...built };
+    const rx = normalizeAngle(-(variant.x ?? 0));
+    const ry = normalizeAngle(-(variant.y ?? 0));
+    if (rx !== 0 || ry !== 0) {
+      (def as unknown as Record<string, unknown>)["transformation"] = { rotation: [rx, ry, 0] };
+    }
+    overrides[stateKey] = def;
+    if (base === undefined) {
+      base = { ...def, name: uniqueBlockName(ctx, def.name ?? safeName(variant.model)) };
+      delete (base as unknown as Record<string, unknown>)["transformation"];
+    }
+    converted++;
+  }
+
+  if (base === undefined || converted === 0) {
+    ctx.report.skipped("blocks", path, "multipart blockstate matched no pack models");
+    return;
+  }
+  ctx.geyserBlocks[`minecraft:${block}`] = {
+    ...base,
+    only_override_states: true,
+    state_overrides: overrides,
+  };
+  ctx.report.converted("blocks", path, [`${converted} custom block state(s) mapped from multipart`]);
+  if (ambiguous > 0) {
+    ctx.report.approximated(
+      "blocks",
+      path,
+      `${ambiguous} state(s) match more than one multipart part — Bedrock shows only the first matching part's model`,
+    );
+  }
 }
 
 /**
@@ -202,6 +394,24 @@ function normalizeAngle(deg: number): number {
   return a;
 }
 
+/**
+ * Unique custom-block name across every block this conversion emits. Geyser
+ * keys custom blocks by `geyser_custom:<name>` and throws when a second entry
+ * claims the same identifier, dropping that whole block mapping.
+ */
+function uniqueBlockName(ctx: ConversionContext, preferred: string): string {
+  const used = new Set<string>();
+  for (const existing of Object.values(ctx.geyserBlocks)) {
+    const name = (existing as { name?: unknown }).name;
+    if (typeof name === "string") used.add(name);
+  }
+  if (!used.has(preferred)) return preferred;
+  for (let i = 2; ; i++) {
+    const candidate = `${preferred}_${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+}
+
 const FULL_CUBE_FACES: JavaFaceName[] = ["up", "down", "north", "south", "east", "west"];
 
 function buildBlockDefinition(
@@ -209,7 +419,9 @@ function buildBlockDefinition(
   modelId: string,
   resolved: ResolvedModel,
 ): BuiltBlockDefinition | undefined {
-  const name = fitPathName(safeName(modelId), BLOCK_TEXTURE_PATH_RESERVED);
+  // Registry name: block models whose ids sanitise identically get distinct
+  // atlas/geometry file names instead of overwriting each other (R-04).
+  const name = uniqueGeneratedName(ctx.generatedNames, "block", modelId, BLOCK_TEXTURE_PATH_RESERVED);
   const elements = resolved.elements ?? [];
   if (elements.length === 0) return undefined;
 
@@ -317,8 +529,12 @@ export function terrainTextureKey(textureId: string): string {
 
 /** Copy a java texture into the pack and register it in terrain_texture.json. */
 function registerTerrainTexture(ctx: ConversionContext, textureId: string): string | undefined {
-  const key = terrainTextureKey(textureId);
-  const textureName = fitPathName(safeName(textureId), BLOCK_TEXTURE_PATH_RESERVED);
+  // Names are allocated through the registry so two texture ids that sanitise
+  // to the same identifier (`ruby-sword` / `ruby_sword`) do not share one
+  // terrain key and file (R-04). Same texture id → same key.
+  const textureName = uniqueGeneratedName(ctx.generatedNames, "block-texture", textureId, BLOCK_TEXTURE_PATH_RESERVED);
+  const key = `gcb_${textureName}`;
+  ctx.blockTextureKeys.set(textureId, key);
   if (ctx.terrainTextures.has(key)) return key;
   const texPath = ctx.java.assetPath("textures", textureId, ".png");
   // For edit: alphaBleed below writes into the image, and the cached instance is

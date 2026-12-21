@@ -5,6 +5,7 @@ import type { WorkerApi } from "./worker/convert.worker.js";
 import { DropZone } from "./components/DropZone.js";
 import { ProgressView } from "./components/ProgressView.js";
 import { ResultView } from "./components/ResultView.js";
+import { HowItWorks } from "./components/Onboarding.js";
 
 type Phase =
   | { kind: "idle" }
@@ -131,10 +132,14 @@ export function App() {
         setPhase({ kind: "done", result, fileName: label, packName });
       } catch (err) {
         if (stale()) return;
+        // A dead worker must not be reused on "Try again": the failed promise
+        // and the terminated/crashed handle would reject every later attempt
+        // until a full page reload. Drop it so the next run spawns a fresh one.
+        terminateWorker();
         setPhase({ kind: "error", message: err instanceof Error ? err.message : String(err) });
       }
     },
-    [getWorker, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, maxCompression, animate2dHeldItems, oxipngLevel, configZips],
+    [getWorker, terminateWorker, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, maxCompression, animate2dHeldItems, oxipngLevel, configZips],
   );
 
   // Terminate the worker on unmount to avoid leaking a thread.
@@ -150,7 +155,7 @@ export function App() {
 
   return (
     <div style={{ maxWidth: 900, margin: "0 auto", padding: "40px 20px" }}>
-      <header style={{ textAlign: "center", marginBottom: 32 }}>
+      <header style={{ textAlign: "center", marginBottom: 24 }}>
         <h1 style={{ margin: 0, fontSize: 32 }}>
           Geyser<span style={{ color: "var(--accent)" }}>Converter</span>
         </h1>
@@ -160,44 +165,81 @@ export function App() {
         </p>
       </header>
 
-      <div style={{ textAlign: "center", marginBottom: 28 }}>
-        <a
-          href="https://ko-fi.com/progamingdk"
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 8,
-            background: "#ff5e5b",
-            color: "#fff",
-            fontWeight: 700,
-            fontSize: 15,
-            textDecoration: "none",
-            padding: "10px 22px",
-            borderRadius: 999,
-            boxShadow: "0 2px 10px rgba(255,94,91,0.4)",
-          }}
-        >
-          ☕ Support development on Ko-fi
-        </a>
-        <div style={{ color: "var(--muted)", fontSize: 12, marginTop: 8 }}>
-          Free & open source — donations help cover dev costs.
-        </div>
-      </div>
-
       {phase.kind === "idle" && (
         <>
+          <HowItWorks />
+
+          <StepHeading n={1} title="Choose your Java resource pack" hint="Or several to merge — #1 wins conflicts" />
           <DropZone onFiles={setPackFiles} selected={packFiles} />
 
-          {/* Compression controls — surfaced (not buried under Advanced) since size is what most people tune. */}
+          {/* Plugin config zips — always visible since they're critical for accuracy. */}
+          <StepHeading n={2} title="Plugin configs & datapacks" hint="Optional — makes custom items map to the right base item" />
           <div
             style={{
               background: "var(--panel)",
               border: "1px solid var(--border)",
               borderRadius: 12,
               padding: 16,
-              marginTop: 16,
+              display: "grid",
+              gap: 12,
+            }}
+          >
+            <div style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.55 }}>
+              Zip the plugin&apos;s config folder (or a datapack) and add it here. The converter reads
+              base items, display names, armour sets, furniture and ModelEngine models from it —
+              without it, modern items fall back to <code style={codeStyle}>minecraft:paper</code>.
+              Multiple zips allowed.
+            </div>
+            <details>
+              <summary style={{ cursor: "pointer", color: "var(--accent)", fontSize: 13, fontWeight: 600 }}>
+                Where do I find these on my server?
+              </summary>
+              <ul style={{ margin: "10px 0 0", paddingLeft: 18, color: "var(--muted)", fontSize: 13, lineHeight: 1.7 }}>
+                <li>Oraxen: <code style={codeStyle}>plugins/Oraxen/items/</code> (and the generated pack at <code style={codeStyle}>plugins/Oraxen/pack/</code> for step 1)</li>
+                <li>Nexo: <code style={codeStyle}>plugins/Nexo/items/</code> (pack at <code style={codeStyle}>plugins/Nexo/pack/</code>)</li>
+                <li>ItemsAdder: <code style={codeStyle}>plugins/ItemsAdder/contents/</code> (pack in <code style={codeStyle}>plugins/ItemsAdder/output/</code>)</li>
+                <li>CraftEngine: <code style={codeStyle}>plugins/CraftEngine/resources/</code></li>
+                <li>HMCCosmetics: <code style={codeStyle}>plugins/HMCCosmetics/cosmetics/</code></li>
+                <li>Datapack: <code style={codeStyle}>world/datapacks/&lt;name&gt;/</code> — zip the folder so <code style={codeStyle}>data/</code> is at the root</li>
+              </ul>
+              <p style={{ margin: "8px 0 0", color: "var(--muted)", fontSize: 12 }}>
+                Zipping the whole plugin folder also works — every <code style={codeStyle}>.yml</code>{" "}
+                inside is searched.
+              </p>
+            </details>
+            <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
+              <span style={{ color: "var(--muted)" }}>Config / datapack zips</span>
+              <input
+                type="file"
+                accept=".zip"
+                multiple
+                style={{ ...inputStyle, padding: 6 }}
+                onChange={async (e) => {
+                  const files = [...(e.target.files ?? [])];
+                  const loaded = await Promise.all(
+                    files.map(async (file) => ({
+                      name: file.name,
+                      bytes: new Uint8Array(await file.arrayBuffer()),
+                    })),
+                  );
+                  setConfigZips(loaded);
+                }}
+              />
+            </label>
+            {configZips.length > 0 && (
+              <span style={{ color: "var(--accent)", fontSize: 13 }}>
+                ✓ {configZips.map((c) => c.name).join(", ")} loaded
+              </span>
+            )}
+          </div>
+
+          <StepHeading n={3} title="Conversion options" hint="Defaults are right for most packs" />
+          <div
+            style={{
+              background: "var(--panel)",
+              border: "1px solid var(--border)",
+              borderRadius: 12,
+              padding: 16,
               display: "grid",
               gap: 12,
             }}
@@ -208,30 +250,24 @@ export function App() {
                 checked={optimizePack}
                 onChange={(e) => setOptimizePack(e.target.checked)}
               />
-              Lossless pack optimization — minify JSON, merge duplicate + drop unused textures (never
-              changes what players see)
+              <span>
+                <b style={{ color: "var(--text)" }}>Lossless pack optimization</b> — minify JSON, merge
+                duplicate + drop unused textures (never changes what players see)
+              </span>
             </label>
             <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
               <input
                 type="checkbox"
-                checked={animate2dHeldItems}
-                onChange={(e) => setAnimate2dHeldItems(e.target.checked)}
+                checked={maxCompression}
+                disabled={!optimizePack}
+                onChange={(e) => setMaxCompression(e.target.checked)}
               />
-              Animate held 2D items — plays an animated sprite's frames while the item is held.
-              Bedrock can't animate item icons, so the inventory picture stays on the first frame,
-              and held items render as a flat card instead of Bedrock's extruded sprite.
+              <span>
+                <b style={{ color: "var(--text)" }}>Maximum compression</b> — losslessly recompress every
+                texture (oxipng) and squeeze the zip harder; ~5–7% smaller packs. Runs in background
+                threads; adds a minute or two on big packs.
+              </span>
             </label>
-            {optimizePack && (
-              <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <input
-                  type="checkbox"
-                  checked={maxCompression}
-                  onChange={(e) => setMaxCompression(e.target.checked)}
-                />
-                Maximum compression — losslessly recompress every texture (oxipng) and squeeze the
-                zip harder; ~5–7% smaller packs. Runs in background threads; adds a minute or two on big packs.
-              </label>
-            )}
             {optimizePack && maxCompression && (
               <label style={{ ...labelStyle, paddingLeft: 24 }}>
                 Compression effort — level {oxipngLevel}{" "}
@@ -250,58 +286,22 @@ export function App() {
                 </span>
               </label>
             )}
-          </div>
-
-          {/* Plugin config zips — always visible since they're critical for accuracy. */}
-          <div
-            style={{
-              background: "var(--panel)",
-              border: "1px solid var(--border)",
-              borderRadius: 12,
-              padding: 16,
-              marginTop: 16,
-              display: "grid",
-              gap: 12,
-            }}
-          >
-            <label style={labelStyle}>
-              Plugin configs & datapacks (optional, multiple allowed) — Oraxen / Nexo / ItemsAdder /
-              CraftEngine items and HMCCosmetics cosmetics. Zip each plugin's config folder (e.g.{" "}
-              <code>plugins/Nexo/items/</code>,{" "}
-              <code>plugins/CraftEngine/resources/</code>,{" "}
-              <code>plugins/HMCCosmetics/cosmetics/</code>) — upload them together or as separate
-              zips. Enables real base items, display names, armor sets, furniture, and
-              back-cosmetic positioning.
-              <br />
-              Using a <strong>datapack</strong> instead of a plugin (Stellarity, Crop &amp; Kettle,
-              anything using <code>minecraft:item_model</code>)? Drop the datapack zip here too —
-              its loot tables, recipes and advancements are what say which vanilla item each custom
-              model is attached to. Without it every item falls back to the modern base item below.
+            <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
               <input
-                type="file"
-                accept=".zip"
-                multiple
-                style={{ ...inputStyle, padding: 6 }}
-                onChange={async (e) => {
-                  const files = [...(e.target.files ?? [])];
-                  const loaded = await Promise.all(
-                    files.map(async (file) => ({
-                      name: file.name,
-                      bytes: new Uint8Array(await file.arrayBuffer()),
-                    })),
-                  );
-                  setConfigZips(loaded);
-                }}
+                type="checkbox"
+                checked={animate2dHeldItems}
+                onChange={(e) => setAnimate2dHeldItems(e.target.checked)}
               />
-              {configZips.length > 0 && (
-                <span style={{ color: "var(--accent)" }}>
-                  ✓ {configZips.map((c) => c.name).join(", ")} loaded
-                </span>
-              )}
+              <span>
+                <b style={{ color: "var(--text)" }}>Animate held 2D items</b> — plays an animated sprite&apos;s
+                frames while the item is held. Bedrock can&apos;t animate item icons, so the inventory
+                picture stays on the first frame, and held items render as a flat card instead of
+                Bedrock&apos;s extruded sprite.
+              </span>
             </label>
           </div>
 
-          <div style={{ marginTop: 16 }}>
+          <div style={{ marginTop: 12 }}>
             <button
               onClick={() => setShowOptions((v) => !v)}
               style={{
@@ -368,7 +368,8 @@ export function App() {
 
           {/* Conversion only starts here — dropping a pack just stages it, so
               config zips and options can be set before the (long) run. */}
-          <div style={{ textAlign: "center", marginTop: 24 }}>
+          <StepHeading n={4} title="Convert" hint="You'll get the .mcpack + mapping files to download" />
+          <div style={{ textAlign: "center", marginTop: 12 }}>
             <button
               onClick={() => {
                 if (packFiles.length > 0) void startConvert(packFiles);
@@ -386,7 +387,7 @@ export function App() {
             </button>
             <div style={{ color: "var(--muted)", fontSize: 12, marginTop: 8 }}>
               {packFiles.length === 0
-                ? "Add a resource pack above to get started."
+                ? "Add a resource pack in step 1 to get started."
                 : "Add any plugin config zips and set your options first — then convert."}
             </div>
           </div>
@@ -429,7 +430,7 @@ export function App() {
           fontSize: 13,
         }}
       >
-        Free & open source. If it saved you time, you can{" "}
+        Free &amp; open source. If it saved you time, you can{" "}
         <a
           href="https://ko-fi.com/progamingdk"
           target="_blank"
@@ -450,7 +451,42 @@ export function App() {
           </a>{" "}
           — issues, contributions and credits for the projects this builds on.
         </div>
+        <div style={{ marginTop: 10, fontSize: 12 }}>
+          Free &amp; open source. Everything runs in your browser — no files are uploaded.
+        </div>
       </footer>
+    </div>
+  );
+}
+
+/** Numbered section heading used to walk the user through the 4 steps. */
+function StepHeading({ n, title, hint }: { n: number; title: string; hint?: string }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "24px 0 10px" }}>
+      <span
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          width: 24,
+          height: 24,
+          borderRadius: 999,
+          background: "var(--accent-dim)",
+          border: "1px solid var(--accent)",
+          color: "var(--accent)",
+          fontSize: 12,
+          fontWeight: 700,
+          flex: "none",
+        }}
+      >
+        {n}
+      </span>
+      <span style={{ fontSize: 16, fontWeight: 650 }}>{title}</span>
+      {hint !== undefined && (
+        <span style={{ fontSize: 12, color: "var(--muted)", marginLeft: "auto", textAlign: "right" }}>
+          {hint}
+        </span>
+      )}
     </div>
   );
 }
@@ -469,6 +505,14 @@ const inputStyle: React.CSSProperties = {
   borderRadius: 8,
   padding: "8px 10px",
   fontSize: 14,
+};
+
+const codeStyle: React.CSSProperties = {
+  background: "var(--bg)",
+  border: "1px solid var(--border)",
+  borderRadius: 4,
+  padding: "1px 5px",
+  fontSize: 12,
 };
 
 export const buttonStyle: React.CSSProperties = {

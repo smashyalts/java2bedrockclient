@@ -92,10 +92,16 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   }
   if (models.length === 0) return undefined;
 
-  // Merge textures child-first (child entries win).
-  const textures: Record<string, string> = {};
+  // Merge textures child-first (child entries win). Null prototype and own
+  // data properties so a texture literally named "__proto__" survives and
+  // lookups never fall through to Object.prototype.
+  const textures: Record<string, string> = Object.create(null) as Record<string, string>;
   for (let i = models.length - 1; i >= 0; i--) {
-    Object.assign(textures, models[i]!.textures ?? {});
+    const layer = models[i]!.textures;
+    if (layer === undefined) continue;
+    for (const [key, value] of Object.entries(layer)) {
+      Object.defineProperty(textures, key, { value, enumerable: true, writable: true, configurable: true });
+    }
   }
   resolveTextureRefs(textures);
 
@@ -143,17 +149,47 @@ export function resolveTextureRef(textures: Record<string, string>, ref: string)
     const key = value.slice(1);
     if (seen.has(key)) return undefined;
     seen.add(key);
-    const next = textures[key];
+    // Own keys only: a ref to "#constructor"/"#toString" must not resolve to an
+    // Object.prototype function (which then crashes callers expecting a string).
+    const next = Object.hasOwn(textures, key) ? textures[key] : undefined;
     if (next === undefined) return undefined;
     value = next;
   }
   return value;
 }
 
-/** Resolve "#name" indirections inside a texture map, in place. */
+/**
+ * Resolve "#name" indirections inside a texture map, in place. Memoised with
+ * path compression: a map that is one long "#" chain used to be walked from
+ * scratch for every key (O(n²) on a model an attacker controls).
+ */
 function resolveTextureRefs(textures: Record<string, string>): void {
+  const memo = new Map<string, string | undefined>();
+  const resolveKey = (key: string, visiting: Set<string>): string | undefined => {
+    if (memo.has(key)) return memo.get(key);
+    if (visiting.has(key)) {
+      memo.set(key, undefined);
+      return undefined;
+    }
+    const raw = Object.hasOwn(textures, key) ? textures[key] : undefined;
+    if (raw === undefined) {
+      memo.set(key, undefined);
+      return undefined;
+    }
+    let out: string | undefined;
+    if (raw.startsWith("#")) {
+      visiting.add(key);
+      const targetKey = raw.slice(1);
+      out = Object.hasOwn(textures, targetKey) ? resolveKey(targetKey, visiting) : undefined;
+      visiting.delete(key);
+    } else {
+      out = raw;
+    }
+    memo.set(key, out);
+    return out;
+  };
   for (const key of Object.keys(textures)) {
-    const resolved = resolveTextureRef(textures, textures[key]!);
+    const resolved = resolveKey(key, new Set());
     if (resolved !== undefined) textures[key] = resolved;
   }
 }

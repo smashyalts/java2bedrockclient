@@ -1,6 +1,7 @@
-import { gunzipSync } from "fflate";
 import { VirtualFs } from "./vfs.js";
 import type { ReadZipResult } from "./zip.js";
+import { gunzipBounded } from "./inflate.js";
+import { sanitizeMemberName } from "./pathSafe.js";
 
 /** gzip magic: 0x1f 0x8b. */
 export function isGzip(bytes: Uint8Array): boolean {
@@ -9,6 +10,10 @@ export function isGzip(bytes: Uint8Array): boolean {
 
 const BLOCK = 512;
 const decoder = new TextDecoder();
+/** Uncompressed tar budget for a single .tar.gz upload (zip-bomb cap, R-01). */
+const MAX_TAR_BYTES = 1024 * 1024 * 1024;
+/** Entry cap for an uncompressed tar stream. */
+const MAX_TAR_ENTRIES = 200_000;
 
 /** Read a NUL-terminated ASCII field from a header block. */
 function readStr(block: Uint8Array, offset: number, length: number): string {
@@ -51,13 +56,19 @@ export function parseTar(bytes: Uint8Array): { name: string; data: Uint8Array }[
   const files: { name: string; data: Uint8Array }[] = [];
   let pos = 0;
   let overrideName: string | undefined; // from a preceding 'L' or pax header
+  let totalBytes = 0;
 
-  while (pos + BLOCK <= bytes.length) {
+  while (pos + BLOCK <= bytes.length && files.length < MAX_TAR_ENTRIES) {
     const header = bytes.subarray(pos, pos + BLOCK);
     // End of archive: a zero-filled block.
     if (header.every((b) => b === 0)) break;
 
     const size = readOctal(header, 124, 12);
+    // A negative size (e.g. "-0000001000" parses to -512) made dataEnd wrap
+    // below dataStart and the next position land on `pos` itself, so the loop
+    // re-read the same header forever while pushing an entry every pass.
+    // Reject negative sizes and guarantee forward progress.
+    if (!Number.isFinite(size) || size < 0) break;
     const typeflag = header[156];
     const dataStart = pos + BLOCK;
     const dataEnd = dataStart + size;
@@ -83,24 +94,36 @@ export function parseTar(bytes: Uint8Array): { name: string; data: Uint8Array }[
       // The zip reader skips those explicitly; without the same guard the two
       // readers behind readZipDetailed disagreed on what a file is, and the
       // phantom entries reached the merge report and the output zip.
-      if (name !== "" && !name.endsWith("/")) files.push({ name, data: data.slice() });
+      if (name !== "" && !name.endsWith("/") && totalBytes + data.length <= MAX_TAR_BYTES) {
+        totalBytes += data.length;
+        files.push({ name, data: data.slice() });
+      }
     } else {
       // Directory ('5') or other metadata — skip, clear any pending name.
       overrideName = undefined;
     }
 
     // Advance past the data, rounded up to the next 512-byte block.
-    pos = dataStart + Math.ceil(size / BLOCK) * BLOCK;
+    const next = dataStart + Math.ceil(size / BLOCK) * BLOCK;
+    if (next <= pos) break; // defensive: never loop on a malformed header
+    pos = next;
   }
   return files;
 }
 
 /** Decompress a .tar.gz / .tgz and read it into a VirtualFs. */
 export function readTarGzDetailed(bytes: Uint8Array): ReadZipResult {
-  const tar = gunzipSync(bytes);
+  // Bounded gunzip: a tiny gzip can expand ~1000× (a 200-byte bomb → GBs).
+  const tar = gunzipBounded(bytes, MAX_TAR_BYTES, "tar.gz archive");
   const vfs = new VirtualFs();
+  const failed: { name: string; reason: string }[] = [];
   for (const entry of parseTar(tar)) {
-    vfs.write(entry.name, entry.data);
+    const name = sanitizeMemberName(entry.name);
+    if (name === undefined) {
+      failed.push({ name: entry.name, reason: "unsafe path in archive member name" });
+      continue;
+    }
+    vfs.write(name, entry.data);
   }
-  return { vfs, failed: [] };
+  return { vfs, failed };
 }

@@ -15,6 +15,7 @@ import { buildFlipbookRenderController, buildItemAttachable } from "../../bedroc
 import { parseLenientJson } from "../../java/json.js";
 import { frameTicks } from "../../java/mcmeta.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
+import { uniqueGeneratedName } from "../../util/generatedName.js";
 import type { JavaElement } from "../../java/model.js";
 
 /** Sanitize a resource location into a safe identifier chunk. */
@@ -173,7 +174,10 @@ function convertSpriteVariant(ctx: ConversionContext, variant: ItemVariant, reso
     return;
   }
 
-  const name = fitPathName(safeName(variant.model), ICON_PATH_RESERVED);
+  // Names are allocated from the per-conversion registry: models that sanitise
+  // to the same identifier (`ruby-sword` / `ruby_sword`) get distinct icon
+  // paths instead of the second silently reusing the first's icon (R-04).
+  const name = uniqueGeneratedName(ctx.generatedNames, "icon", variant.model, ICON_PATH_RESERVED);
   const iconKey = colorHint !== undefined ? `${name}_${colorHint.toString(16)}` : name;
   const outPath = `textures/geyser_custom/${iconKey}.png`;
 

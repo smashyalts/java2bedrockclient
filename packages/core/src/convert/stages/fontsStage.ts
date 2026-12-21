@@ -104,14 +104,30 @@ export const fontsStage: PipelineStage = {
       const prefix = `assets/${ns}/font/`;
       for (const path of ctx.java.list({ prefix, suffix: ".json" })) {
         const asset = ctx.java.readJson<FontAsset>(path);
-        if (asset?.providers === undefined) continue;
+        if (!Array.isArray(asset?.providers)) continue;
         let glyphs = 0;
         for (const provider of asset.providers) {
+          // Per-provider isolation (R-27): a malformed provider (null, chars
+          // rows that are not strings, non-array chars) used to throw out of
+          // the stage and discard every glyph collected so far.
+          try {
+          if (provider === null || typeof provider !== "object") {
+            ctx.report.error("fonts", path, "font provider is not an object — skipped");
+            continue;
+          }
           if (provider.type !== "bitmap") {
             ctx.report.skipped("fonts", path, `font provider type "${provider.type}" has no Bedrock equivalent`);
             continue;
           }
-          if (provider.file === undefined || provider.chars === undefined || provider.chars.length === 0) continue;
+          if (
+            provider.file === undefined ||
+            !Array.isArray(provider.chars) ||
+            provider.chars.length === 0 ||
+            !provider.chars.every((row) => typeof row === "string")
+          ) {
+            ctx.report.error("fonts", path, "bitmap provider has a malformed \"chars\" table — skipped");
+            continue;
+          }
 
           const loc = parseResourceLocation(provider.file.replace(/\.png$/, ""));
           const texPath = `assets/${loc.namespace}/textures/${loc.path}.png`;
@@ -155,6 +171,9 @@ export const fontsStage: PipelineStage = {
               glyphs++;
             });
           });
+          } catch (err) {
+            ctx.report.error("fonts", path, err instanceof Error ? err.message : String(err));
+          }
         }
         if (glyphs > 0) {
           ctx.report.approximated(

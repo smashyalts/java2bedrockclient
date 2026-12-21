@@ -73,7 +73,7 @@ export interface OverlayResult {
   /** The Java pack format overlays were resolved for. */
   target: number | undefined;
   /** Overlays applied, in the order applied, with the asset files each supplied. */
-  applied: { directory: string; files: number }[];
+  applied: { directory: string; files: number; notes?: string[] }[];
   /** Overlays for other versions, left out. */
   skipped: string[];
 }
@@ -103,7 +103,6 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
   const meta = asRecord(parseLenientJson(vfs.readText(root + "pack.mcmeta") ?? ""));
   const entries = asRecord(meta?.["overlays"])?.["entries"];
   if (!Array.isArray(entries)) return none;
-
   const overlays: { directory: string; min?: number; max?: number }[] = [];
   for (const raw of entries) {
     const entry = asRecord(raw);
@@ -124,6 +123,7 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
 
   const result: OverlayResult = { target, applied: [], skipped: [] };
   const encoder = new TextEncoder();
+  const removedDirs = new Set<string>();
   for (const overlay of overlays) {
     const prefix = root + overlay.directory + "/";
     const files = vfs.list({ prefix });
@@ -133,6 +133,7 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
       (overlay.max === undefined || target <= overlay.max);
     if (applies) {
       let count = 0;
+      const notes: string[] = [];
       for (const path of files) {
         const rel = path.slice(prefix.length);
         // pack.mcmeta and pack.png inside an overlay are ignored by the
@@ -146,15 +147,42 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
         if (baseDoc !== undefined && topDoc !== undefined) {
           vfs.write(dest, encoder.encode(JSON.stringify(mergeAdditive(rel, [topDoc, baseDoc], []))));
         } else {
+          // An additive file that does not parse on either side cannot be
+          // merged; the overlay copy replaces the base whole. That is a real
+          // (silent) loss of the base pack's entries, so say so.
+          if (baseDoc === undefined && isAdditive(rel)) {
+            notes.push(`${rel}: additive file could not be merged — overlay copy replaces the base entry whole`);
+          }
           vfs.write(dest, bytes);
         }
         count++;
       }
-      result.applied.push({ directory: overlay.directory, files: count });
+      result.applied.push({ directory: overlay.directory, files: count, ...(notes.length > 0 ? { notes } : {}) });
     } else {
       result.skipped.push(overlay.directory);
     }
+    if (files.length > 0) removedDirs.add(overlay.directory);
     for (const path of files) vfs.delete(path);
+  }
+  // Every overlay folder that existed has now been folded in (or skipped) and
+  // deleted, so root `overlays.entries` would point at directories that no
+  // longer exist. Drop those entries so the merged pack does not tell the
+  // client to look for them; declarations whose folder was never present are
+  // left alone.
+  const metaPath = root + "pack.mcmeta";
+  const metaText = vfs.readText(metaPath);
+  const doc = asRecord(parseLenientJson(metaText ?? ""));
+  const overlaysSection = asRecord(doc?.["overlays"]);
+  if (removedDirs.size > 0 && doc !== undefined && overlaysSection !== undefined && Array.isArray(overlaysSection["entries"])) {
+    const surviving = (overlaysSection["entries"] as unknown[]).filter((entry) => {
+      const dir = asRecord(entry)?.["directory"];
+      return typeof dir === "string" && !removedDirs.has(dir);
+    });
+    if (surviving.length !== overlaysSection["entries"].length) {
+      if (surviving.length === 0) delete doc["overlays"];
+      else doc["overlays"] = { ...overlaysSection, entries: surviving };
+      vfs.writeText(metaPath, JSON.stringify(doc));
+    }
   }
   return result;
 }
@@ -364,7 +392,8 @@ function mergeAdditive(path: string, docs: unknown[], shadowed: string[]): unkno
   if (path === "pack.mcmeta" || path.endsWith("/pack.mcmeta")) return mergePackMeta(docs);
   if (/(?:^|\/)assets\/[^/]+\/atlases\//.test(path)) return mergeListField(docs, "sources");
   if (/(?:^|\/)assets\/[^/]+\/font\//.test(path)) return mergeListField(docs, "providers");
-  // sounds.json and lang: flat key -> value maps; first pack wins a shared key.
+  if (/(?:^|\/)assets\/[^/]+\/sounds\.json$/.test(path)) return mergeSounds(docs, shadowed);
+  // lang: flat key -> value maps; first pack wins a shared key.
   return mergeKeys(docs, shadowed);
 }
 
@@ -374,16 +403,91 @@ function mergeAdditive(path: string, docs: unknown[], shadowed: string[]): unkno
  * every pack's entries survived when one pack's value was dropped.
  */
 function mergeKeys(docs: unknown[], shadowed: string[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const seenShadowed = new Set<string>();
   for (const doc of docs) {
     const obj = asRecord(doc);
     if (obj === undefined) continue;
     for (const [key, value] of Object.entries(obj)) {
-      if (key in out) {
-        if (!shadowed.includes(key)) shadowed.push(key);
+      if (Object.hasOwn(out, key)) {
+        if (!seenShadowed.has(key)) {
+          seenShadowed.add(key);
+          shadowed.push(key);
+        }
         continue;
       }
-      out[key] = value;
+      setOwn(out, key, value);
+    }
+  }
+  return out;
+}
+
+/** Define a key as an own data property — `__proto__` included. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * Merge Java `sounds.json` files the way the client stacks packs.
+ *
+ * A plain key union dropped the lower pack's sound list whenever two packs
+ * defined the same event — the loudest kind of silent loss, because the sound
+ * simply goes missing in game. Instead: for a shared event the `sounds` arrays
+ * are concatenated (higher-priority pack's entries first, matching the
+ * first-wins rule everywhere else), other event fields keep the first pack's
+ * value and record a shadow, and a pack that sets `replace: true` discards
+ * everything earlier packs defined for that event before adding its own.
+ */
+function mergeSounds(docs: unknown[], shadowed: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const mergedLists = new Map<string, unknown[]>();
+  const seenShadowed = new Set<string>();
+  const noteShadow = (key: string): void => {
+    if (!seenShadowed.has(key)) {
+      seenShadowed.add(key);
+      shadowed.push(key);
+    }
+  };
+  for (const doc of docs) {
+    const obj = asRecord(doc);
+    if (obj === undefined) continue;
+    for (const [key, value] of Object.entries(obj)) {
+      const incoming = asRecord(value);
+      const existing = asRecord(out[key]);
+      if (incoming === undefined || existing === undefined) {
+        // Non-object event definitions (or first definition): first wins.
+        if (Object.hasOwn(out, key)) noteShadow(key);
+        else setOwn(out, key, value);
+        continue;
+      }
+      const sounds = Array.isArray(incoming["sounds"]) ? [...(incoming["sounds"] as unknown[])] : [];
+      if (!Object.hasOwn(out, key)) {
+        const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(incoming)) setOwn(copy, k, v);
+        setOwn(copy, "sounds", sounds);
+        setOwn(out, key, copy);
+        mergedLists.set(key, sounds);
+        continue;
+      }
+      if (incoming["replace"] === true) {
+        // This pack replaces the event wholesale (Java `replace: true`).
+        for (const [k, v] of Object.entries(incoming)) setOwn(existing, k, v);
+        setOwn(existing, "sounds", sounds);
+        mergedLists.set(key, sounds);
+        continue;
+      }
+      for (const [k, v] of Object.entries(incoming)) {
+        if (k === "sounds" || k === "replace") continue;
+        if (Object.hasOwn(existing, k)) {
+          if (JSON.stringify(existing[k]) !== JSON.stringify(v)) noteShadow(key);
+        } else {
+          setOwn(existing, k, v);
+        }
+      }
+      const list = mergedLists.get(key) ?? (Array.isArray(existing["sounds"]) ? (existing["sounds"] as unknown[]) : []);
+      list.push(...sounds);
+      setOwn(existing, "sounds", list);
+      mergedLists.set(key, list);
     }
   }
   return out;
@@ -395,14 +499,14 @@ function mergeKeys(docs: unknown[], shadowed: string[]): Record<string, unknown>
  * does not get stitched or drawn twice.
  */
 function mergeListField(docs: unknown[], field: string): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const items: unknown[] = [];
   const seen = new Set<string>();
   for (const doc of docs) {
     const obj = asRecord(doc);
     if (obj === undefined) continue;
     for (const [key, value] of Object.entries(obj)) {
-      if (key !== field && !(key in out)) out[key] = value;
+      if (key !== field && !Object.hasOwn(out, key)) setOwn(out, key, value);
     }
     const list = obj[field];
     if (!Array.isArray(list)) continue;
@@ -440,12 +544,12 @@ function mergePackMeta(docs: unknown[]): unknown {
     const obj = asRecord(doc);
     if (obj === undefined) continue;
     for (const [key, value] of Object.entries(obj)) {
-      if (key !== "pack" && key !== "overlays" && !(key in out)) out[key] = value;
+      if (key !== "pack" && key !== "overlays" && !Object.hasOwn(out, key)) out[key] = value;
     }
     const pack = asRecord(obj["pack"]);
     if (pack !== undefined) {
       for (const [key, value] of Object.entries(pack)) {
-        if (!(key in packSection)) packSection[key] = value;
+        if (!Object.hasOwn(packSection, key)) packSection[key] = value;
       }
       const declared = formatRange(pack);
       format = pickMax(format, pack["pack_format"]);

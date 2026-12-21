@@ -1,11 +1,15 @@
 import type { ConversionContext, PipelineStage } from "../context.js";
 import { parseLenientJson } from "../../java/json.js";
+import { VANILLA_LANG_KEYS } from "../../data/vanillaLangKeys.js";
 
 /**
  * Converts Java lang JSON files into Bedrock .lang files.
  * Java locale codes are lowercase (en_us); Bedrock uses xx_XX.
- * Custom translation keys pass through 1:1 (Geyser sends them verbatim);
- * vanilla key renames are not attempted.
+ * Custom translation keys pass through 1:1 (Geyser sends them verbatim).
+ * Vanilla keys are kept and also emitted under their Bedrock key when a
+ * verified rename exists (Bedrock's `item.diamond_sword.name` /
+ * `tile.log.oak.name` vs Java's `item.minecraft.diamond_sword` /
+ * `block.minecraft.oak_log`).
  */
 export const langStage: PipelineStage = {
   name: "lang",
@@ -24,11 +28,23 @@ export const langStage: PipelineStage = {
         }
         const bedrockCode = toBedrockLocale(code);
         const map = locales.get(bedrockCode) ?? new Map<string, string>();
+        let remapped = 0;
         for (const [key, value] of Object.entries(entries)) {
-          if (typeof value === "string") map.set(key, value);
+          if (typeof value !== "string") continue;
+          map.set(key, value);
+          if (Object.hasOwn(VANILLA_LANG_KEYS, key)) {
+            const target = VANILLA_LANG_KEYS[key]!;
+            if (!map.has(target)) {
+              map.set(target, value);
+              remapped++;
+            }
+          }
         }
         locales.set(bedrockCode, map);
-        ctx.report.converted("lang", path, [`texts/${bedrockCode}.lang`]);
+        ctx.report.converted("lang", path, [
+          `texts/${bedrockCode}.lang`,
+          ...(remapped > 0 ? [`${remapped} vanilla key(s) also written under their Bedrock key`] : []),
+        ]);
       }
     }
 
