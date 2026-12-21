@@ -171,7 +171,11 @@ export const optimizeStage: PipelineStage = {
     // stitched chest composites all fall in that bucket.
     const passthrough = ctx.bedrock
       .list({ suffix: ".png" })
-      .filter((p) => !GENERATED_PNG_PREFIXES.some((prefix) => p.startsWith(prefix)));
+      .filter(
+        (p) =>
+          ctx.bedrock.originOf(p)?.origin !== "generated" &&
+          !GENERATED_PNG_PREFIXES.some((prefix) => p.startsWith(prefix)),
+      );
     const encoder = ctx.options.pngEncoder;
     for (const batch of chunkByPixels(ctx, passthrough)) {
       const decoded: { path: string; origLen: number; image: RgbaImage }[] = [];

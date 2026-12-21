@@ -727,7 +727,7 @@ function registerTerrainTexture(ctx: ConversionContext, textureId: string): stri
   // a still while flipbooksStage reported success (R3 LG-01).
   alphaBleed(img);
   const out = `textures/geyser_custom/blocks/${textureName}`;
-  ctx.bedrock.write(out + ".png", encodePng(img));
+  ctx.bedrock.write(out + ".png", encodePng(img), { origin: "generated", stage: "blocks" });
   ctx.terrainTextures.set(key, { textures: out });
   // Record the key only after the texture actually exists, so flipbooksStage
   // never looks up a key for a failed decode (R3 residual).

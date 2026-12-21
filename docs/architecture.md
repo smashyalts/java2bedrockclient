@@ -140,17 +140,17 @@ Ordered by leverage; each is independently shippable:
    `ResolvedConfig` (frozen options + parsed hints/sources/stats) and
    `HostCapabilities` (encoder/recompressor); delete dead `namespaces`,
    duplicated `configZipProvided`/`hintCount` plumbing; validate inputs once.
-4. **R7 shared protocol:** one `ConvertRequest`/`ConvertResponse` type shared by
-   core, API worker, web worker and tests; API integration tests with an
-   injectable child factory.
-5. **R8 provenance:** optional `VirtualFs.write(path, data, { origin, stage })`;
-   `optimizeStage` uses `originOf` instead of `GENERATED_PNG_PREFIXES` for
-   generated textures while keeping the JSON reference scan as the transition
-   safety net; share convention roots with `verify/lossless.ts`.
-6. **R9 test harness:** shared `test/helpers` fixtures, invariant suite (all
-   output paths clean and ≤79 chars, report caps, texture reference resolution,
-   encoder batch caps, overlapping conversions), API HTTP tests, golden
-   snapshot, `tsconfig.tools.json` for scripts/bench.
+5. **R8 provenance (foundation implemented):** `VirtualFs.write`/`writeText`/`writeJson`
+   accept `{ origin, stage }`, `originOf(path)` reports it, and generated icon/atlas
+   writes from items/geometry and block textures are tagged; `optimizeStage` skips
+   re-encoding `origin === "generated"` files even without a path prefix. Next:
+   tag every generated emitter and drive the dead-file sweep from declarations
+   instead of the JSON reference scan.
+6. **R9 test harness (partially implemented):** `test/review3.test.ts` covers the
+   round-3 regressions and a path/report invariant (clean paths ≤ 79 chars, report
+   `ok`). Next: shared `test/helpers`, full invariant suite (report caps, texture
+   reference resolution, encoder batch caps, overlapping conversions), API HTTP
+   tests, golden snapshot, `tsconfig.tools.json` for scripts/bench.
 7. **R10 typed boundaries:** per-file validators for `readJson`/model/variant/
    mcmeta shapes so malformed input produces report entries rather than
    exceptions; delete duplicated `McmetaAnimation` interfaces.
@@ -159,7 +159,14 @@ Ordered by leverage; each is independently shippable:
    returned map applied by packaging).
 9. **R12 plugin parser registry:** explicit phases for Oraxen/Nexo/ItemsAdder/
    CraftEngine/HMCCosmetics/datapack parsers.
-10. **R13 API artifact + CI:** bundle the API/worker so production does not need
+10. **R4 request seam:** introduce `ConvertRequest` (user input + `configZips`),
+    `ResolvedConfig` (frozen options + parsed hints/sources/stats) and
+    `HostCapabilities` (encoder/recompressor); delete dead `namespaces`,
+    duplicated `configZipProvided`/`hintCount` plumbing; validate inputs once.
+11. **R7 shared protocol:** one `ConvertRequest`/`ConvertResponse` type shared by
+    core, API worker, web worker and tests; API integration tests with an
+    injectable child factory.
+12. **R13 API artifact + CI:** bundle the API/worker so production does not need
     `tsx` at runtime; CI runs typecheck, tests, web build, API smoke.
 
 ## 9. Invariants to preserve

@@ -271,7 +271,7 @@ export const geometryStage: PipelineStage = {
       encoder: ctx.options.pngEncoder,
       poolThreshold: ctx.limits.encodePoolThreshold,
       flushPixels: ctx.limits.encodeFlushPixels,
-      write: (path, bytes) => ctx.bedrock.write(path, bytes),
+      write: (path, bytes) => ctx.bedrock.write(path, bytes, { origin: "generated", stage: "items-3d" }),
       onError: (source, message) => ctx.report.error("items-3d", source, message),
     });
     const enqueue = (job: EncodeJob): Promise<void> => encodeQueue.enqueue(job);

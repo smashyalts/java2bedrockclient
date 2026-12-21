@@ -8,6 +8,7 @@ import { readZipDetailed as readZipViaZip } from "../src/io/zip.js";
 import { writeZip } from "../src/io/zip.js";
 import { uniqueGeneratedName } from "../src/util/generatedName.js";
 import { verifyLossless } from "../src/verify/lossless.js";
+import { isCleanRelativePath } from "../src/io/pathSafe.js";
 
 const enc = new TextEncoder();
 
@@ -164,6 +165,31 @@ describe("round 3 fixes", () => {
       at += p.length;
     }
     expect(() => precheckPngBytes(png)).toThrow(/expands past/);
+  });
+
+  it("emits only clean paths <= 79 chars and a report ok flag", async () => {
+    const tex = solidPng(16, 16);
+    const longModel = "x".repeat(120);
+    const pack = zipOf({
+      "pack.mcmeta": JSON.stringify({ pack: { pack_format: 34 } }),
+      "assets/minecraft/models/item/stick.json": JSON.stringify({
+        parent: "minecraft:item/handheld",
+        textures: { layer0: `test:item/${longModel}` },
+        overrides: [{ predicate: { custom_model_data: 1 }, model: `test:item/${longModel}` }],
+      }),
+      [`assets/test/models/item/${longModel}.json`]: JSON.stringify({
+        parent: "minecraft:item/handheld",
+        textures: { layer0: `test:item/${longModel}` },
+      }),
+      [`assets/test/textures/item/${longModel}.png`]: tex,
+    });
+    const result = await convertPack(pack, { packName: "Paths" });
+    expect(result.report.ok).toBe(true);
+    const out = readZip(result.mcpack);
+    for (const path of out.list()) {
+      expect(isCleanRelativePath(path)).toBe(true);
+      expect(path.length).toBeLessThanOrEqual(79);
+    }
   });
 
   it("reads back a small zip written by writeZip", () => {

@@ -101,7 +101,7 @@ export const itemsStage: PipelineStage = {
       encoder: ctx.options.pngEncoder,
       poolThreshold: ctx.limits.encodePoolThreshold,
       flushPixels: ctx.limits.encodeFlushPixels,
-      write: (path, bytes) => ctx.bedrock.write(path, bytes),
+      write: (path, bytes) => ctx.bedrock.write(path, bytes, { origin: "generated", stage: "items" }),
       onError: (source, message) => ctx.report.error("items", source, message),
     });
     let done = 0;
