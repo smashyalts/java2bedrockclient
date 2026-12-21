@@ -10,8 +10,8 @@ export type VariantPredicate =
    * `has_component` predicate arrives without one.
    */
   | { type: "condition"; property: string; expected?: boolean; component?: string; index?: number }
-  | { type: "match"; property: string; value: string }
-  | { type: "range_dispatch"; property: string; threshold: number; scale?: number; normalize?: boolean };
+  | { type: "match"; property: string; value: string; index?: number }
+  | { type: "range_dispatch"; property: string; threshold: number; scale?: number; normalize?: boolean; index?: number };
 
 export interface ItemVariant {
   /** Vanilla item this variant attaches to, e.g. "minecraft:stick". Undefined for
@@ -254,6 +254,27 @@ const GEYSER_RANGE_PROPERTIES: Record<string, string> = dict({
   "bundle/fullness": "bundle_fullness",
 });
 
+/**
+ * Java's `damage` and `count` range properties default to `normalize: true`
+ * (value ÷ max, 0–1); Geyser's reader defaults to false (raw points). Always
+ * state it, or a 0.5 threshold is read as 0 damage points and always matches.
+ */
+const NORMALIZABLE_RANGE_PROPERTIES = new Set(["damage", "count"]);
+
+function rangeExtras(geyserProperty: string, node: ItemModelNode): { normalize?: boolean; index?: number } {
+  if (NORMALIZABLE_RANGE_PROPERTIES.has(geyserProperty)) {
+    return { normalize: typeof node["normalize"] === "boolean" ? (node["normalize"] as boolean) : true };
+  }
+  return cmdIndex(geyserProperty, node);
+}
+
+/** `custom_model_data` reads `index` (default 0) of the component's list; Geyser does too. */
+function cmdIndex(geyserProperty: string, node: ItemModelNode): { index?: number } {
+  return geyserProperty === "custom_model_data" && typeof node.index === "number" && node.index !== 0
+    ? { index: node.index }
+    : {};
+}
+
 interface ItemModelNode {
   type?: string;
   model?: ItemModelNode | string;
@@ -423,6 +444,7 @@ function flattenNodeBody(
       }
       // Java scales the property value before threshold comparison; forward it.
       const scale = typeof node["scale"] === "number" && Number.isFinite(node["scale"]) ? (node["scale"] as number) : undefined;
+      const extra = rangeExtras(geyserProperty, node);
       const rawEntries = Array.isArray(node.entries) ? node.entries : [];
       const entries = rawEntries
         .filter(
@@ -450,6 +472,7 @@ function flattenNodeBody(
               property: geyserProperty,
               threshold: entry.threshold,
               ...(scale !== undefined ? { scale } : {}),
+              ...extra,
             },
           ],
           ctx,
@@ -502,7 +525,7 @@ function flattenNodeBody(
             caseIndex++;
             flattenNode(
               c.model,
-              [...predicates, { type: "match", property: geyserProperty, value }],
+              [...predicates, { type: "match", property: geyserProperty, value, ...cmdIndex(geyserProperty, node) }],
               ctx,
               (priority ?? 0) + caseIndex,
             );

@@ -135,6 +135,74 @@ describe("accuracy improvements", () => {
     expect(priorityByIcon["custom_item_gauge_empty"]).toBe(0);
   });
 
+  it("states Java's normalize default and custom_model_data index on modern predicates", async () => {
+    const sprite = (name: string) =>
+      JSON.stringify({ parent: "minecraft:item/generated", textures: { layer0: `custom:item/${name}` } });
+    const leaf = (name: string) => ({ type: "minecraft:model", model: `custom:item/${name}` });
+    const zip = fixtureZip({
+      "pack.mcmeta": JSON.stringify({ pack: { pack_format: 46 } }),
+      // No `normalize` key: Java reads it as true, Geyser as false.
+      "assets/custom/items/worn.json": JSON.stringify({
+        model: {
+          type: "minecraft:range_dispatch",
+          property: "minecraft:damage",
+          entries: [{ threshold: 0.5, model: leaf("worn_half") }],
+          fallback: leaf("worn_new"),
+        },
+      }),
+      "assets/custom/items/stack.json": JSON.stringify({
+        model: {
+          type: "minecraft:range_dispatch",
+          property: "minecraft:count",
+          normalize: false,
+          entries: [{ threshold: 32, model: leaf("stack_big") }],
+          fallback: leaf("stack_small"),
+        },
+      }),
+      "assets/custom/items/dial.json": JSON.stringify({
+        model: {
+          type: "minecraft:range_dispatch",
+          property: "minecraft:custom_model_data",
+          index: 1,
+          entries: [{ threshold: 3, model: leaf("dial_on") }],
+          fallback: leaf("dial_off"),
+        },
+      }),
+      "assets/custom/items/badge.json": JSON.stringify({
+        model: {
+          type: "minecraft:select",
+          property: "minecraft:custom_model_data",
+          index: 2,
+          cases: [{ when: "gold", model: leaf("badge_gold") }],
+          fallback: leaf("badge_plain"),
+        },
+      }),
+      ...Object.fromEntries(
+        ["worn_half", "worn_new", "stack_big", "stack_small", "dial_on", "dial_off", "badge_gold", "badge_plain"].map(
+          (n) => [`assets/custom/models/item/${n}.json`, sprite(n)],
+        ),
+      ),
+      ...Object.fromEntries(
+        ["worn_half", "worn_new", "stack_big", "stack_small", "dial_on", "dial_off", "badge_gold", "badge_plain"].map(
+          (n) => [`assets/custom/textures/item/${n}.png`, png()],
+        ),
+      ),
+    });
+    const result = await convertPack(zip, { packName: "PredicateOptions" });
+    const defs = JSON.parse(result.geyserMappings!).items["minecraft:paper"] as {
+      bedrock_options: { icon: string };
+      predicate?: Record<string, unknown>[];
+    }[];
+    const predicateOf = (icon: string) =>
+      defs.find((d) => d.bedrock_options.icon === `custom_item_${icon}`)?.predicate?.[0];
+
+    expect(predicateOf("worn_half")).toMatchObject({ property: "damage", threshold: 0.5, normalize: true });
+    expect(predicateOf("stack_big")).toMatchObject({ property: "count", threshold: 32, normalize: false });
+    expect(predicateOf("dial_on")).toMatchObject({ property: "custom_model_data", threshold: 3, index: 1 });
+    expect(predicateOf("dial_on")).not.toHaveProperty("normalize");
+    expect(predicateOf("badge_gold")).toMatchObject({ type: "match", value: "gold", index: 2 });
+  });
+
   it("sizes visible bounds to the model extents", async () => {
     const zip = fixtureZip({
       "pack.mcmeta": JSON.stringify({ pack: { pack_format: 15 } }),
