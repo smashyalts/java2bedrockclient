@@ -4,11 +4,13 @@ import { buildGeometry } from "../../bedrock/geometry.js";
 import { buildDisplayAnimations } from "../../bedrock/animations.js";
 import { buildFlipbookRenderController, buildItemAttachable } from "../../bedrock/attachable.js";
 import { parseLenientJson } from "../../java/json.js";
-import { alphaBleed, decodeCached, decodePng, encodePng, type RgbaImage } from "../../image/png.js";
-import { timeOp, timeOpAsync } from "../../report/timings.js";
+import { alphaBleed, decodeCached, decodePng, type RgbaImage } from "../../image/png.js";
+import { createEncodeQueue, type EncodeJob } from "../../image/encodeQueue.js";
+import { timeOp } from "../../report/timings.js";
 import { renderModelIcon } from "../../image/modelRender.js";
 import { defaultUv } from "../../bedrock/geometry.js";
-import { buildDefinition, safeName } from "./itemsStage.js";
+import { buildDefinition } from "./itemsStage.js";
+import { safeName } from "../../naming/packNaming.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
 import { parseScaleMagnitude, type FurnitureTransform } from "../../java/configShared.js";
 import { frameTicks } from "../../java/mcmeta.js";
@@ -161,13 +163,22 @@ function loadTextureUncached(ctx: ConversionContext, textureId: string): LoadedT
   }
 
   const baseTime = frameTicks(meta.animation.frametime);
-  // Cap the frame list before mapping: a crafted .png.mcmeta with a huge
-  // `frames` array would otherwise expand into unbounded images below.
-  const rawEntries = meta.animation.frames ?? strip.map((_, i) => i);
-  const entries = rawEntries.slice(0, MAX_MCMA_FRAMES).map((f) => {
-    if (typeof f === "number") return { index: f, ticks: baseTime };
-    return { index: f.index, ticks: frameTicks(f.time ?? baseTime) };
-  });
+  // Validate and cap the frame list before mapping: a crafted .png.mcmeta with
+  // a huge or malformed `frames` array must not expand into unbounded images or
+  // throw inside the resample loop (R3 stages F3-02).
+  const rawFrames = meta.animation.frames;
+  const rawEntries: unknown[] = Array.isArray(rawFrames) ? rawFrames : strip.map((_, i) => i);
+  const entries: { index: number; ticks: number }[] = [];
+  for (const f of rawEntries.slice(0, MAX_MCMA_FRAMES)) {
+    if (typeof f === "number") {
+      if (Number.isInteger(f) && f >= 0) entries.push({ index: Math.min(f, strip.length - 1), ticks: baseTime });
+    } else if (f !== null && typeof f === "object") {
+      const obj = f as { index?: unknown; time?: unknown };
+      if (typeof obj.index === "number" && Number.isInteger(obj.index) && obj.index >= 0) {
+        entries.push({ index: Math.min(obj.index, strip.length - 1), ticks: frameTicks(obj.time ?? baseTime) });
+      }
+    }
+  }
   if (entries.length === 0) return { frames: strip, frametime: baseTime };
 
   // Interpolated animation: Java cross-fades between frames every tick, so
@@ -215,18 +226,6 @@ function loadTextureUncached(ctx: ConversionContext, textureId: string): LoadedT
  * Converts 3D item models collected by the items stage into Bedrock
  * geometry + attachable + animation trios, and registers Geyser mappings.
  */
-/** A PNG encode deferred until the batch flush (path + the image to encode). */
-interface EncodeJob {
-  path: string;
-  image: RgbaImage;
-}
-
-/** Below this many deferred encodes, the pool round-trip isn't worth it; encode inline. */
-const ENCODE_POOL_THRESHOLD = 24;
-
-/** Queued RGBA pixels that trigger an encode flush (~128 MB of RGBA). */
-const ENCODE_FLUSH_PIXELS = 32 * 1024 * 1024;
-
 /** Hard cap on source/expanded flipbook frames read from one .png.mcmeta. */
 const MAX_MCMA_FRAMES = 4096;
 
@@ -262,36 +261,20 @@ export const geometryStage: PipelineStage = {
     // frames across the whole pack — repeated animation frames and shared
     // texture sets (bow_0/1/2 charge variants) reuse one PNG.
     const atlasCache = new Map<string, string>();
-    // PNG encoding is the stage hotspot. Every atlas/icon path and all geometry
-    // is emitted synchronously below, but the pixel encodes are collected here
-    // and flushed once — in parallel across the injected worker pool when present.
-    const encodeJobs: EncodeJob[] = [];
     // Decode each source texture once, even when many models share it.
     const textureCache: StageTextureCache = { map: new Map(), pixels: 0 };
     // Read sprites.json once instead of re-parsing it per model.
     const spritesJson = ctx.java.readJson<Record<string, string>>("sprites.json") ?? {};
-
-    // Flush whenever the queued RGBA passes a pixel budget. convertModel calls
-    // `enqueue` for every atlas/icon, which awaits a flush mid-model when the
-    // budget is crossed — the old code checked only AFTER a whole model, so one
-    // animated model could queue 600 atlases before any flush (R2-03).
-    const encoder = ctx.options.pngEncoder;
-    let queuedPixels = 0;
-    const flush = async (): Promise<void> => {
-      const jobs = encodeJobs.splice(0);
-      queuedPixels = 0;
-      if (encoder !== undefined && jobs.length >= ENCODE_POOL_THRESHOLD) {
-        const pngs = await timeOpAsync("png.encode.pool", () => encoder.encode(jobs.map((j) => j.image)));
-        jobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
-      } else {
-        for (const j of jobs) ctx.bedrock.write(j.path, encodePng(j.image));
-      }
-    };
-    const enqueue = async (job: EncodeJob): Promise<void> => {
-      encodeJobs.push(job);
-      queuedPixels += job.image.width * job.image.height;
-      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
-    };
+    // PNG encoding is the stage hotspot. The shared encode queue bounds queued
+    // RGBA, batches pool jobs, and falls back safely on encoder failure (R2-03/R3).
+    const encodeQueue = createEncodeQueue({
+      encoder: ctx.options.pngEncoder,
+      poolThreshold: ctx.limits.encodePoolThreshold,
+      flushPixels: ctx.limits.encodeFlushPixels,
+      write: (path, bytes) => ctx.bedrock.write(path, bytes),
+      onError: (source, message) => ctx.report.error("items-3d", source, message),
+    });
+    const enqueue = (job: EncodeJob): Promise<void> => encodeQueue.enqueue(job);
 
     let done = 0;
     for (const [modelId, group] of byModel) {
@@ -303,7 +286,7 @@ export const geometryStage: PipelineStage = {
         ctx.report.error("items-3d", modelId, err instanceof Error ? err.message : String(err));
       }
     }
-    await flush();
+    await encodeQueue.flush();
   },
 };
 
@@ -318,6 +301,17 @@ async function convertModel(
 ): Promise<void> {
   const resolved = group[0]!.resolved;
   const elements = resolved.elements ?? [];
+  if (
+    elements.some((el) =>
+      Object.values(el.faces ?? {}).some((f) => typeof f.tintindex === "number" && f.tintindex >= 0),
+    )
+  ) {
+    ctx.report.approximated(
+      "items-3d",
+      modelId,
+      "model faces use tintindex — Bedrock geometry cannot apply Java biome/team tints (R3 LG-10)",
+    );
+  }
 
   // 1. Collect the distinct textures used by element faces.
   const textureIds = new Set<string>();
@@ -370,9 +364,9 @@ async function convertModel(
   const HARD_TIMELINE_CAP = 2000;
   const frameCap =
     ctx.options.maxAnimationFrames > 0
-      ? ctx.options.maxAnimationFrames
+      ? Math.min(Math.max(1, Math.floor(ctx.options.maxAnimationFrames)), HARD_TIMELINE_CAP)
       : Math.min(fullSlots, HARD_TIMELINE_CAP);
-  const timelineFrames = Math.min(fullSlots, frameCap);
+  const timelineFrames = Math.max(1, Math.min(fullSlots, frameCap));
   const maxSourceFrames = fullSlots; // for the subsample report note
   // fps for the render controller; compensates when the timeline is subsampled.
   const fps = (timelineFrames * 20) / durationTicks;
@@ -624,10 +618,17 @@ async function convertModel(
       timelineFrames < maxSourceFrames
         ? ` (subsampled from ${maxSourceFrames} source frames)`
         : "";
-    ctx.report.converted("items-3d", modelId, [
-      ...outputs,
-      `animated: ${timelineFrames} frames @ ${fps.toFixed(1)} fps via render controller${note}`,
-    ]);
+    if (timelineFrames < maxSourceFrames) {
+      ctx.report.approximated("items-3d", modelId, `animation subsampled to ${timelineFrames} of ${maxSourceFrames} source frames`, [
+        ...outputs,
+        `animated: ${timelineFrames} frames @ ${fps.toFixed(1)} fps via render controller${note}`,
+      ]);
+    } else {
+      ctx.report.converted("items-3d", modelId, [
+        ...outputs,
+        `animated: ${timelineFrames} frames @ ${fps.toFixed(1)} fps via render controller${note}`,
+      ]);
+    }
   } else if (geo.usedUvRotation || atlasDownscale !== undefined) {
     const reason =
       atlasDownscale !== undefined

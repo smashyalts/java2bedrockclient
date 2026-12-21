@@ -40,6 +40,11 @@ export interface VariantExtraction {
   unsupported: { origin: string; reason: string }[];
 }
 
+/** True for a non-null, non-array object (JSON object shape guard). */
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
  * Extract legacy override-based variants from assets/&lt;ns&gt;/models/item/*.json.
  * `bowPullConsumed` — base items consumed by a bow-pull group are skipped entirely.
@@ -53,7 +58,10 @@ export function extractLegacyVariants(
     const prefix = `assets/${ns}/models/item/`;
     for (const path of pack.list({ prefix, suffix: ".json" })) {
       const model = pack.readJson<JavaModel>(path);
-      if (model?.overrides === undefined || model.overrides.length === 0) continue;
+      // Validate container shapes: `{"overrides":{}}` or `"overrides":[null]`
+      // used to throw out of extraction and discard the whole items stage
+      // (R3-F05).
+      if (!isPlainObject(model) || !Array.isArray(model.overrides) || model.overrides.length === 0) continue;
       const itemName = path.slice(prefix.length, -".json".length);
       // Overrides on non-minecraft namespaces do not attach to a vanilla item.
       const baseItem = ns === "minecraft" ? `minecraft:${itemName}` : undefined;
@@ -62,7 +70,11 @@ export function extractLegacyVariants(
       if (baseItem !== undefined && bowPullConsumed?.has(baseItem)) continue;
 
       for (const override of model.overrides) {
-        const predicate = override.predicate ?? {};
+        if (!isPlainObject(override)) {
+          out.unsupported.push({ origin: path, reason: "malformed override entry is not an object — skipped" });
+          continue;
+        }
+        const predicate = isPlainObject(override.predicate) ? override.predicate : {};
         const rawCmd = predicate["custom_model_data"];
         // custom_model_data lands verbatim in geyser_mappings.json (Geyser
         // expects an integer); strings/objects/null were copied through and
@@ -278,8 +290,11 @@ export function extractModernVariants(
       const name = path.slice(prefix.length, -".json".length);
       const itemModelId = `${ns}:${name}`;
       if (bowPullConsumed?.has(itemModelId)) continue;
-      if (asset?.model === undefined) {
-        out.unsupported.push({ origin: path, reason: "items asset without model node" });
+      if (!isPlainObject(asset) || !isPlainObject(asset.model)) {
+        out.unsupported.push({
+          origin: path,
+          reason: isPlainObject(asset) ? "items asset without a model object" : "items asset is not a JSON object",
+        });
         continue;
       }
       // A definition for a vanilla item name in the minecraft namespace overrides
@@ -299,6 +314,10 @@ function flattenNode(
   priority?: number,
 ): void {
   const depth = ctx.depth ?? 0;
+  if (!isPlainObject(node)) {
+    ctx.out.unsupported.push({ origin: ctx.origin, reason: "malformed item model node is not an object — skipped" });
+    return;
+  }
   if (depth > 64) {
     ctx.out.unsupported.push({
       origin: ctx.origin,
@@ -337,7 +356,7 @@ function flattenNodeBody(
     }
     case "composite": {
       // Bedrock cannot layer multiple models on one item; take the first and flag it.
-      const models = node.models ?? [];
+      const models = Array.isArray(node.models) ? node.models : [];
       if (models.length > 0) {
         ctx.out.unsupported.push({
           origin: ctx.origin,
@@ -348,11 +367,21 @@ function flattenNodeBody(
       return;
     }
     case "condition": {
-      const property = (node.property ?? "").replace(/^minecraft:/, "");
+      const property = (typeof node.property === "string" ? node.property : "").replace(/^minecraft:/, "");
       const geyserProperty = GEYSER_CONDITIONS[property];
       // `has_component` carries the component it tests for, and Geyser rejects
       // the entire mappings file if it's missing — treat an absent one the same
       // as an unsupported condition rather than emitting an unloadable file.
+      if (geyserProperty === "custom_model_data" && node.index !== undefined) {
+        if (!(typeof node.index === "number" && Number.isSafeInteger(node.index) && node.index >= 0)) {
+          ctx.out.unsupported.push({
+            origin: ctx.origin,
+            reason: `condition "custom_model_data" has a non-integer index (${String(node.index).slice(0, 20)}) — default (false) branch used`,
+          });
+          if (node.on_false) flattenNode(node.on_false, predicates, ctx, priority);
+          return;
+        }
+      }
       const extra =
         geyserProperty === "has_component"
           ? typeof node.component === "string"
@@ -382,7 +411,7 @@ function flattenNodeBody(
       return;
     }
     case "range_dispatch": {
-      const property = (node.property ?? "").replace(/^minecraft:/, "");
+      const property = (typeof node.property === "string" ? node.property : "").replace(/^minecraft:/, "");
       const geyserProperty = GEYSER_RANGE_PROPERTIES[property];
       if (geyserProperty === undefined) {
         ctx.out.unsupported.push({
@@ -402,7 +431,7 @@ function flattenNodeBody(
             typeof e === "object" &&
             typeof (e as { threshold?: unknown }).threshold === "number" &&
             Number.isFinite((e as { threshold: number }).threshold) &&
-            (e as { model?: unknown }).model !== undefined,
+            isPlainObject((e as { model?: unknown }).model),
         )
         .sort((a, b) => a.threshold - b.threshold);
       if (entries.length !== rawEntries.length) {
@@ -432,7 +461,7 @@ function flattenNodeBody(
       return;
     }
     case "select": {
-      const property = (node.property ?? "").replace(/^minecraft:/, "");
+      const property = (typeof node.property === "string" ? node.property : "").replace(/^minecraft:/, "");
       const geyserProperty = GEYSER_MATCH_PROPERTIES[property];
       if (geyserProperty === undefined) {
         ctx.out.unsupported.push({
@@ -446,7 +475,9 @@ function flattenNodeBody(
       // otherwise shadow them depending on how Geyser happens to order equal
       // priorities — the same trap range_dispatch above already avoids.
       let caseIndex = 0;
-      for (const c of node.cases ?? []) {
+      const cases = Array.isArray(node.cases) ? node.cases : [];
+      for (const c of cases) {
+        if (!isPlainObject(c)) continue;
         const whens = Array.isArray(c.when) ? c.when : [c.when];
         for (const when of whens) {
           // Convert non-string when values (numbers, booleans) to strings.
@@ -556,8 +587,8 @@ export interface BowPullGroup {
 
 /** Pick a single representative standby model from an on_false node. */
 function standbyModelOf(node: ItemModelNode | undefined): string | undefined {
-  if (node === undefined) return undefined;
-  const type = (node.type ?? "").replace(/^minecraft:/, "");
+  if (!isPlainObject(node)) return undefined;
+  const type = (typeof node.type === "string" ? node.type : "").replace(/^minecraft:/, "");
   if (type === "model" && typeof node.model === "string") return node.model;
   return undefined; // select/composite/etc. → not a plain-standby bow
 }
@@ -567,7 +598,11 @@ function pullStagesOf(node: ItemModelNode): BowPullStage[] | undefined {
   const stages: BowPullStage[] = [];
   const fallbackModel = standbyModelOf(node.fallback);
   if (fallbackModel !== undefined) stages.push({ pull: 0, model: fallbackModel });
-  for (const entry of node.entries ?? []) {
+  const rawEntries = Array.isArray(node.entries) ? node.entries : [];
+  for (const entry of rawEntries) {
+    if (!isPlainObject(entry) || typeof entry.threshold !== "number" || !Number.isFinite(entry.threshold)) {
+      return undefined;
+    }
     const m = standbyModelOf(entry.model);
     if (m === undefined) return undefined; // 3D / nested stage model — not supported here
     stages.push({ pull: entry.threshold, model: m });
@@ -606,7 +641,10 @@ export function extractBowPullGroups(pack: JavaPack): {
     const prefix = `assets/${ns}/models/item/`;
     for (const path of pack.list({ prefix, suffix: ".json" })) {
       const model = pack.readJson<JavaModel>(path);
-      if (model?.overrides === undefined || model.overrides.length === 0) continue;
+      // Validate container shapes: `{"overrides":{}}` or `"overrides":[null]`
+      // used to throw out of extraction and discard the whole items stage
+      // (R3-F05).
+      if (!isPlainObject(model) || !Array.isArray(model.overrides) || model.overrides.length === 0) continue;
       const itemName = path.slice(prefix.length, -".json".length);
       const baseItem = ns === "minecraft" ? `minecraft:${itemName}` : undefined;
       if (baseItem === undefined) continue; // Only vanilla-namespace legacy bow-pull
@@ -614,10 +652,12 @@ export function extractBowPullGroups(pack: JavaPack): {
       const pulling: { override: NonNullable<JavaModel["overrides"]>[number]; pull: number }[] = [];
       let hasNonPulling = false;
       for (const override of model.overrides) {
-        const predicate = override.predicate ?? {};
+        if (!isPlainObject(override)) continue;
+        const predicate = isPlainObject(override.predicate) ? override.predicate : {};
         if (predicate["pulling"] !== undefined) {
           if (predicate["pulling"] === 0) continue;
-          const pull = typeof predicate["pull"] === "number" ? predicate["pull"] : 0;
+          if (typeof override.model !== "string" || override.model === "") continue;
+          const pull = typeof predicate["pull"] === "number" && Number.isFinite(predicate["pull"]) ? predicate["pull"] : 0;
           pulling.push({ override, pull });
         } else {
           hasNonPulling = true;
@@ -646,18 +686,18 @@ export function extractBowPullGroups(pack: JavaPack): {
     const prefix = `assets/${ns}/items/`;
     for (const path of pack.list({ prefix, suffix: ".json" })) {
       const asset = pack.readJson<ItemsAsset>(path);
-      const root = asset?.model;
-      if (root === undefined) continue;
-      if ((root.type ?? "").replace(/^minecraft:/, "") !== "condition") continue;
-      if ((root.property ?? "").replace(/^minecraft:/, "") !== "using_item") continue;
+      const root = isPlainObject(asset) ? asset.model : undefined;
+      if (!isPlainObject(root)) continue;
+      if ((typeof root.type === "string" ? root.type : "").replace(/^minecraft:/, "") !== "condition") continue;
+      if ((typeof root.property === "string" ? root.property : "").replace(/^minecraft:/, "") !== "using_item") continue;
 
       const standbyModel = standbyModelOf(root.on_false);
-      const onTrue = root.on_true;
+      const onTrue = isPlainObject(root.on_true) ? root.on_true : undefined;
       if (standbyModel === undefined || onTrue === undefined) continue;
-      if ((onTrue.type ?? "").replace(/^minecraft:/, "") !== "range_dispatch") continue;
+      if ((typeof onTrue.type === "string" ? onTrue.type : "").replace(/^minecraft:/, "") !== "range_dispatch") continue;
       // Bows use `use_duration`; crossbows use `crossbow/pull` and put a
       // charge-state select in on_false (handled above → skipped here).
-      if ((onTrue.property ?? "").replace(/^minecraft:/, "") !== "use_duration") continue;
+      if ((typeof onTrue.property === "string" ? onTrue.property : "").replace(/^minecraft:/, "") !== "use_duration") continue;
 
       const stages = pullStagesOf(onTrue);
       if (stages === undefined) continue;

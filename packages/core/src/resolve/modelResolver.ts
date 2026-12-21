@@ -65,6 +65,15 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   let current: string | undefined = id;
   for (let depth = 0; current !== undefined && depth < 32; depth++) {
     let model = loadModel(pack, current);
+    // Malformed model shapes: JSON `null`, arrays/primitives, or a non-string
+    // `parent` used to throw inside resolution (R3-F06). Treat them as absent
+    // or as a terminal model instead of aborting the caller.
+    if (model !== undefined && (model === null || typeof model !== "object" || Array.isArray(model))) {
+      model = undefined;
+    }
+    if (model !== undefined && model.parent !== undefined && typeof model.parent !== "string") {
+      model = { ...model, parent: undefined };
+    }
     if (model === undefined) {
       // Terminal sprite/entity markers stay terminal; other vanilla parents
       // (block/cube_all, block/cross, …) resolve against the built-in library.
@@ -97,9 +106,10 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   // lookups never fall through to Object.prototype.
   const textures: Record<string, string> = Object.create(null) as Record<string, string>;
   for (let i = models.length - 1; i >= 0; i--) {
-    const layer = models[i]!.textures;
-    if (layer === undefined) continue;
-    for (const [key, value] of Object.entries(layer)) {
+    const layer = models[i]!.textures as unknown;
+    if (layer === null || layer === undefined || typeof layer !== "object" || Array.isArray(layer)) continue;
+    for (const [key, value] of Object.entries(layer as Record<string, unknown>)) {
+      if (typeof value !== "string") continue;
       Object.defineProperty(textures, key, { value, enumerable: true, writable: true, configurable: true });
     }
   }
@@ -110,9 +120,9 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   let elements: JavaElement[] | undefined;
   let textureSize: [number, number] | undefined;
   for (const model of models) {
-    if (model.elements !== undefined) {
+    if (Array.isArray(model.elements) && model.elements.length > 0) {
       elements = model.elements;
-      textureSize = model.texture_size;
+      textureSize = Array.isArray(model.texture_size) ? model.texture_size : undefined;
       break;
     }
   }

@@ -31,10 +31,10 @@ const api: WorkerApi = {
       onProgress("reading plugin configs", 0, 1);
       // The pipeline parses plugin config zips once (hints + ModelEngine
       // blueprint scan) and reports unreadable zips with the same friendly
-      // message. Copy the bytes: the caller transfers `zipBytes` below.
+      // message. Use the received buffers directly — no second full copy.
       options = {
         ...options,
-        pluginConfigZips: configZips.map((z) => z.slice()),
+        pluginConfigZips: configZips,
         configZipProvided: true,
       };
     }

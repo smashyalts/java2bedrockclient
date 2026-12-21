@@ -1,10 +1,11 @@
 import { blit, createImage, scaleNearest, type RgbaImage } from "./png.js";
+import { DEFAULT_LIMITS } from "../policy.js";
 import { timeOp } from "../report/timings.js";
 
 /** Bedrock rejects textures with a side longer than this (and so do we). */
-export const MAX_ATLAS_DIM = 4096;
-/** Hard pixel ceiling for one atlas (16.7 Mpx ≈ 64 MB RGBA). */
-export const MAX_ATLAS_PIXELS = 4096 * 4096;
+export const MAX_ATLAS_DIM = DEFAULT_LIMITS.atlasDim;
+/** Total atlas pixels (4096² = 16.7 Mpx ≈ 64 MB RGBA). */
+export const MAX_ATLAS_PIXELS = DEFAULT_LIMITS.atlasPixels;
 
 export interface AtlasPlacement {
   /** Pixel offset of this texture's tile in the atlas. */

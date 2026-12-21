@@ -19,7 +19,7 @@ import {
   type RgbaImage,
 } from "../../image/png.js";
 import { renderModelIcon } from "../../image/modelRender.js";
-import { safeName } from "./itemsStage.js";
+import { safeName } from "../../naming/packNaming.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
 import { uniqueGeneratedName } from "../../util/generatedName.js";
 
@@ -388,9 +388,14 @@ function loadFirstFrame(ctx: ConversionContext, textureId: string): RgbaImage | 
   return decoded;
 }
 
+/** Icon key allocated through the shared "icon" registry (R3 stages F3-07). */
+function bowIconKey(ctx: ConversionContext, name: string): string {
+  return uniqueGeneratedName(ctx.generatedNames, "icon", `bow_${name}_icon`, 0);
+}
+
 /** Register a flat icon that reuses an already-written stage texture path. */
 function registerIcon(ctx: ConversionContext, name: string, texturePath: string): string {
-  const iconKey = `bow_${name}_icon`;
+  const iconKey = bowIconKey(ctx, name);
   if (!ctx.itemTextures.has(iconKey)) {
     ctx.itemTextures.set(iconKey, { textures: texturePath });
   }
@@ -399,13 +404,18 @@ function registerIcon(ctx: ConversionContext, name: string, texturePath: string)
 
 /** Render an isometric icon of the standby 3D model. */
 function renderStandbyIcon(ctx: ConversionContext, name: string, resolved: ResolvedModel): string {
-  const iconKey = `bow_${name}_icon`;
+  const iconKey = bowIconKey(ctx, name);
   if (ctx.itemTextures.has(iconKey)) return iconKey;
   const images = new Map<string, RgbaImage>();
   for (const element of resolved.elements ?? []) {
     for (const face of Object.values(element.faces ?? {})) {
       const id = resolveTextureRef(resolved.textures, face.texture);
       if (id !== undefined && !images.has(id)) {
+        const texPath = ctx.java.assetPath("textures", id, ".png");
+        const decoded = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
+        if (decoded !== undefined && decoded.height > decoded.width && ctx.java.has(texPath + ".mcmeta")) {
+          ctx.report.approximated("bow-pull", name, `animated bow texture ${id} cropped to first frame for the icon`);
+        }
         const img = loadFirstFrame(ctx, id);
         if (img !== undefined) images.set(id, img);
       }

@@ -77,6 +77,26 @@ export const texturesStage: PipelineStage = {
       // ItemsAdder pack) that the optimizer then swept back out.
     }
     ctx.progress("textures", paths.length, paths.length);
+
+    // Unsupported shader / OptiFine / CTM assets used to be ignored silently
+    // while the README claimed they were reported (R3 LG-04). Aggregate one
+    // skipped entry per root so the report stays readable.
+    const roots = new Map<string, number>();
+    for (const path of ctx.java.list({ prefix: "assets/" })) {
+      let root: string | undefined;
+      if (/\/shaders\//.test(path)) root = "shaders";
+      else if (/\/optifine\//.test(path)) root = "optifine";
+      else if (/\/mcpatcher\//.test(path)) root = "mcpatcher";
+      else if (path.toLowerCase().endsWith(".properties")) root = "optifine/ctm (.properties)";
+      if (root !== undefined) roots.set(root, (roots.get(root) ?? 0) + 1);
+    }
+    for (const [root, count] of roots) {
+      ctx.report.skipped(
+        "textures",
+        root,
+        `${count} Java shader/OptiFine/CTM asset(s) have no Bedrock resource-pack equivalent`,
+      );
+    }
   },
 };
 

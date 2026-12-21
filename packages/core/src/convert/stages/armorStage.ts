@@ -1,7 +1,7 @@
 import type { ConversionContext, GeyserItemDefinition, PipelineStage } from "../context.js";
 import { ARMOR_SLOTS, buildArmorAttachable, buildElytraAttachable, type ArmorPiece } from "../../bedrock/armor.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
-import { safeName } from "./itemsStage.js";
+import { safeName } from "../../naming/packNaming.js";
 import { alphaBleed, cloneImage, decodeCached, encodePng, firstFrame } from "../../image/png.js";
 import { fitFilePath } from "../../util/packPath.js";
 import { uniqueGeneratedName } from "../../util/generatedName.js";
@@ -15,10 +15,12 @@ import { uniqueGeneratedName } from "../../util/generatedName.js";
 const ARMOR_TEXTURE_RESERVED = "textures/geyser_custom/armor/_layer1.png".length;
 
 interface EquipmentAsset {
+  dyeable?: unknown;
   layers?: {
     humanoid?: { texture: string }[];
     humanoid_leggings?: { texture: string }[];
     wings?: { texture: string }[];
+    [kind: string]: unknown;
   };
 }
 
@@ -58,6 +60,26 @@ export const armorStage: PipelineStage = {
         if (ns === "minecraft" && VANILLA_MATERIALS.has(name)) continue;
         const asset = ctx.java.readJson<EquipmentAsset>(path);
         if (asset?.layers === undefined) continue;
+        // Multi-layer / extra equipment kinds were silently dropped (R3 LG-09).
+        const droppedLayers = [
+          ["humanoid", asset.layers.humanoid],
+          ["humanoid_leggings", asset.layers.humanoid_leggings],
+          ["wings", asset.layers.wings],
+        ].reduce((n, [, list]) => n + (Array.isArray(list) ? Math.max(0, list.length - 1) : 0), 0);
+        const otherKinds = Object.keys(asset.layers).filter(
+          (k) => k !== "humanoid" && k !== "humanoid_leggings" && k !== "wings",
+        );
+        if (droppedLayers > 0 || otherKinds.length > 0 || asset.dyeable !== undefined) {
+          const parts: string[] = [];
+          if (droppedLayers > 0) parts.push(`${droppedLayers} extra layer texture(s) beyond the first per slot`);
+          if (otherKinds.length > 0) parts.push(`unsupported equipment kind(s): ${otherKinds.join(", ")}`);
+          if (asset.dyeable !== undefined) parts.push("dyeable color mask");
+          ctx.report.approximated(
+            "armor",
+            path,
+            `${parts.join("; ")} not converted (Bedrock armor layers are static single-texture per slot)`,
+          );
+        }
         const set: ArmorSet = {
           id: `${ns}:${name}`,
           name: uniqueGeneratedName(ctx.generatedNames, "armor", `${ns}_${name}`, ARMOR_TEXTURE_RESERVED),
@@ -148,6 +170,7 @@ function convertArmorSet(
     let img = image;
     if (img.height > img.width && ctx.java.has(src + ".mcmeta")) {
       img = firstFrame(img);
+      ctx.report.approximated("armor", set.origin, `${key} texture is animated — cropped to its first frame (Bedrock armor layers are static)`);
     } else {
       img = cloneImage(img);
     }
@@ -187,7 +210,11 @@ function convertArmorSet(
     }
     if (matches.length === 0) {
       // Emit a standalone attachable so server-side item APIs can still use it.
-      const identifier = `geyser_custom:${set.name}_${piece}`;
+      // Reserve its identifier so a later item/bow/armor pass cannot claim it (R3 stages F3-09).
+      const baseIdentifier = `geyser_custom:${set.name}_${piece}`;
+      let identifier = baseIdentifier;
+      for (let i = 2; ctx.usedBedrockIdentifiers.has(identifier); i++) identifier = `${baseIdentifier}_${i}`;
+      ctx.usedBedrockIdentifiers.add(identifier);
       ctx.bedrock.writeJson(
         fitFilePath("attachables/geyser_custom/armor/", `${set.name}_${piece}`, ".json"),
         buildArmorAttachable({ identifier, piece, texture }),

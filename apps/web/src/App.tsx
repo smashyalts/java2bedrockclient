@@ -16,6 +16,8 @@ type Phase =
 /** Plugin config / datapack zip limits (mirrors the API multipart limits). */
 const MAX_CONFIG_FILES = 16;
 const MAX_CONFIG_FILE_SIZE = 256 * 1024 * 1024;
+/** Aggregate config payload cap (mirrors the API's 512 MB aggregate upload cap). */
+const MAX_CONFIG_TOTAL_SIZE = 512 * 1024 * 1024;
 
 export function App() {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -52,6 +54,8 @@ export function App() {
    * Racing the call against this turns that into an error the user can act on.
    */
   const workerFailedRef = useRef<Promise<never> | null>(null);
+  /** Rejects the pending convert when the user presses Cancel. */
+  const cancelRejectRef = useRef<((err: Error) => void) | null>(null);
 
   const getWorker = useCallback((): { api: Remote<WorkerApi>; failed: Promise<never> } => {
     if (apiRef.current === null || workerFailedRef.current === null) {
@@ -103,7 +107,7 @@ export function App() {
       const packName =
         files.length === 1
           ? strip(first.name)
-          : `Merged: ${files.map((f) => strip(f.name)).join(" + ")}`;
+          : `Merged ${files.map((f) => strip(f.name)).join(" + ")}`;
       const label = files.length === 1 ? first.name : `${files.length} packs`;
       setPhase({ kind: "converting", stage: "reading files", done: 0, total: 1, fileName: label });
       try {
@@ -114,7 +118,11 @@ export function App() {
         );
         if (stale()) return;
         const { api, failed } = getWorker();
-        const result = await Promise.race([failed, api.convert(
+        const cancelled = new Promise<never>((_resolve, reject) => {
+          cancelRejectRef.current = reject;
+        });
+        cancelled.catch(() => {});
+        const result = await Promise.race([failed, cancelled, api.convert(
           transfer(packs, packs.map((p) => p.buffer)),
           {
             packName,
@@ -125,15 +133,14 @@ export function App() {
             if (stale()) return;
             setPhase({ kind: "converting", stage, done, total, fileName: label });
           }),
-          configZips.map((c) => {
-            // Copy once — configZips state may be reused on a later conversion,
-            // and transfer() neuters the buffer we hand off.
-            const copy = c.bytes.slice();
-            return transfer(copy, [copy.buffer]);
-          }),
+          // Pass plain copies through structured clone: the worker reads them
+          // directly. The old slice()+transfer()+worker slice() made three
+          // resident copies (up to 8 GiB transiently) (R3 apps #5).
+          configZips.map((c) => c.bytes),
           oxipngLevel,
         )]);
         if (stale()) return;
+        cancelRejectRef.current = null;
         setPhase({ kind: "done", result, fileName: label, packName });
       } catch (err) {
         if (stale()) return;
@@ -154,6 +161,8 @@ export function App() {
 
   const cancelConversion = useCallback(() => {
     runId.current++;
+    cancelRejectRef.current?.(new Error("conversion cancelled"));
+    cancelRejectRef.current = null;
     terminateWorker();
     setPhase({ kind: "idle" });
   }, [terminateWorker]);
@@ -220,15 +229,28 @@ export function App() {
                 multiple
                 style={{ ...inputStyle, padding: 6 }}
                 onChange={async (e) => {
-                  const files = [...(e.target.files ?? [])];
-                  // Cap count and per-file size BEFORE reading into memory: the
-                  // file input had no limit at all (R2-05 note).
-                  const tooBig = files.filter((f) => f.size > MAX_CONFIG_FILE_SIZE);
-                  const accepted = files.filter((f) => f.size <= MAX_CONFIG_FILE_SIZE).slice(0, MAX_CONFIG_FILES);
-                  const skipped = files.length - accepted.length;
+                  const rawFiles = [...(e.target.files ?? [])];
+                  // Cap count, per-file size AND aggregate size BEFORE reading
+                  // into memory: 16×256 MB otherwise buffered up to 4 GiB.
+                  const withinPerFile = rawFiles.filter((f) => f.size <= MAX_CONFIG_FILE_SIZE);
+                  const tooMany = withinPerFile.slice(MAX_CONFIG_FILES);
+                  const capped = withinPerFile.slice(0, MAX_CONFIG_FILES);
+                  const accepted: File[] = [];
+                  let total = 0;
+                  let overAggregate = 0;
+                  for (const f of capped) {
+                    if (total + f.size > MAX_CONFIG_TOTAL_SIZE) {
+                      overAggregate++;
+                      continue;
+                    }
+                    total += f.size;
+                    accepted.push(f);
+                  }
+                  const tooBig = rawFiles.length - withinPerFile.length;
+                  const skipped = rawFiles.length - accepted.length;
                   setConfigError(
                     skipped > 0
-                      ? `Skipped ${skipped} file(s) — limits: ${MAX_CONFIG_FILES} zips, ${MAX_CONFIG_FILE_SIZE / (1024 * 1024)} MB each`
+                      ? `Skipped ${skipped} file(s) — limits: ${MAX_CONFIG_FILES} zips, ${MAX_CONFIG_FILE_SIZE / (1024 * 1024)} MB each, ${MAX_CONFIG_TOTAL_SIZE / (1024 * 1024)} MB total${overAggregate > 0 ? ` (${overAggregate} over aggregate limit)` : ""}${tooMany.length > 0 ? ` (${tooMany.length} over count limit)` : ""}`
                       : null,
                   );
                   const loaded = await Promise.all(
@@ -238,7 +260,6 @@ export function App() {
                     })),
                   );
                   setConfigZips(loaded);
-                  if (tooBig.length > 0 && skipped === 0) setConfigError("file too large");
                 }}
               />
             </label>

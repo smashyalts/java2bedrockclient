@@ -3,6 +3,7 @@ import type { ReadZipResult } from "./zip.js";
 import { gunzipBounded } from "./inflate.js";
 import { safeReportText, sanitizeMemberName } from "./pathSafe.js";
 import type { ByteBudget } from "./zipReader.js";
+import { DEFAULT_LIMITS } from "../policy.js";
 
 /** gzip magic: 0x1f 0x8b. */
 export function isGzip(bytes: Uint8Array): boolean {
@@ -12,11 +13,11 @@ export function isGzip(bytes: Uint8Array): boolean {
 const BLOCK = 512;
 const decoder = new TextDecoder();
 /** Uncompressed tar budget for a single .tar.gz upload (zip-bomb cap, R-01). */
-export const MAX_TAR_BYTES = 256 * 1024 * 1024;
+export const MAX_TAR_BYTES = DEFAULT_LIMITS.tarBytes;
 /** Entry cap for an uncompressed tar stream. */
-const MAX_TAR_ENTRIES = 200_000;
+const MAX_TAR_ENTRIES = DEFAULT_LIMITS.tarEntries;
 /** Cap on a GNU longname ('L') or pax ('x'/'g') payload decoded into a string. */
-const MAX_METADATA_BYTES = 16 * 1024;
+const MAX_METADATA_BYTES = DEFAULT_LIMITS.tarMetadataBytes;
 
 /** Read a NUL-terminated ASCII field from a header block. */
 function readStr(block: Uint8Array, offset: number, length: number): string {
@@ -47,6 +48,23 @@ function readOctal(block: Uint8Array, offset: number, length: number): number {
   if (s === "") return 0;
   const n = parseInt(s, 8);
   return Number.isFinite(n) ? n : 0;
+}
+
+/** Extract the `path` record from a pax extended header, honouring record lengths. */
+function paxPath(data: Uint8Array): string | undefined {
+  let pos = 0;
+  let result: string | undefined;
+  while (pos < data.length) {
+    const space = data.indexOf(0x20, pos);
+    if (space < 0 || space - pos > 10) break;
+    const len = parseInt(decoder.decode(data.subarray(pos, space)), 10);
+    if (!Number.isFinite(len) || len <= space - pos || pos + len > data.length) break;
+    const record = decoder.decode(data.subarray(space + 1, pos + len)).replace(/\n$/, "");
+    const eq = record.indexOf("=");
+    if (eq > 0 && record.slice(0, eq) === "path") result = record.slice(eq + 1);
+    pos += len;
+  }
+  return result;
 }
 
 /**
@@ -85,14 +103,11 @@ export function parseTar(bytes: Uint8Array): { name: string; data: Uint8Array }[
       overrideName =
         size <= MAX_METADATA_BYTES ? readStr(data, 0, data.length).replace(/\0+$/, "") : undefined;
     } else if (typeflag === 0x78 /* 'x' */ || typeflag === 0x67 /* 'g' */) {
-      // pax header: records "<len> key=value\n"; we only want path.
-      if (size <= MAX_METADATA_BYTES) {
-        const text = decoder.decode(data);
-        const m = text.match(/\d+ path=([^\n]*)\n/);
-        if (m) overrideName = m[1];
-      } else {
-        overrideName = undefined;
-      }
+      // pax header: records "<len> key=value\n", where len is the total byte
+      // length of the record including the digits and space. Parse by length,
+      // not by an unanchored regex, so a `comment` value containing "path="
+      // cannot hijack the next member's name (R3 area-1 F4).
+      overrideName = size <= MAX_METADATA_BYTES ? paxPath(data) : undefined;
     } else if (typeflag === 0 || typeflag === 0x30 /* '0' regular */) {
       let name = overrideName;
       if (name === undefined) {
@@ -131,13 +146,27 @@ export function readTarGzDetailed(bytes: Uint8Array, sharedBudget?: ByteBudget):
   // Bounded gunzip: a tiny gzip can expand ~1000× (a 200-byte bomb → GBs).
   const tar = gunzipBounded(bytes, limit, "tar.gz archive");
   if (sharedBudget !== undefined) sharedBudget.remaining -= tar.length;
+  // First-wins like the zip reader; duplicates and budget/cap truncation are
+  // reported as failed entries instead of silently overwriting or dropping (R3 F5).
   const vfs = new VirtualFs();
   const failed: { name: string; reason: string }[] = [];
-  for (const entry of parseTar(tar)) {
+  const entries = parseTar(tar);
+  if (entries.length === 0) throw new Error("no readable entries in tar archive");
+  let totalBytes = 0;
+  for (const entry of entries) {
     const name = sanitizeMemberName(entry.name);
     if (name === undefined) {
       failed.push({ name: safeReportText(entry.name, 200), reason: "unsafe path in archive member name" });
       continue;
+    }
+    if (vfs.has(name)) {
+      failed.push({ name: safeReportText(name, 200), reason: "duplicate entry ignored (first wins)" });
+      continue;
+    }
+    totalBytes += entry.data.length;
+    if (totalBytes > MAX_TAR_BYTES) {
+      failed.push({ name: safeReportText(name, 200), reason: `tar content exceeds ${MAX_TAR_BYTES} bytes — remaining entries dropped` });
+      break;
     }
     vfs.write(name, entry.data);
   }

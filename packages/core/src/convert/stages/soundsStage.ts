@@ -1,11 +1,22 @@
 import type { ConversionContext, PipelineStage } from "../context.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
 
+interface JavaSoundEntry {
+  name: string;
+  volume?: number;
+  pitch?: number;
+  stream?: boolean;
+  weight?: number;
+  type?: string;
+  preload?: boolean;
+  attenuation_distance?: number;
+}
+
 interface JavaSoundEvent {
   category?: string;
   subtitle?: string;
   replace?: boolean;
-  sounds?: (string | { name: string; volume?: number; pitch?: number; stream?: boolean })[];
+  sounds?: (string | JavaSoundEntry)[];
 }
 
 /**
@@ -19,6 +30,9 @@ export const soundsStage: PipelineStage = {
     // Null prototype + defineProperty: an event literally named "__proto__"
     // used to vanish (or replace the map's prototype) on assignment.
     const definitions: Record<string, object> = Object.create(null) as Record<string, object>;
+    /** Sound files referenced by at least one event (the optimizer drops the rest). */
+    const referenced = new Set<string>();
+    const copied: { from: string; to: string }[] = [];
 
     for (const ns of ctx.java.namespaces()) {
       // Copy sound files.
@@ -29,12 +43,13 @@ export const soundsStage: PipelineStage = {
         const data = ctx.java.read(path);
         if (data !== undefined) {
           ctx.bedrock.write(out, data);
-          ctx.report.converted("sounds", path, [out]);
+          copied.push({ from: path, to: out });
         }
       }
 
       const soundsJson = ctx.java.readJson<Record<string, JavaSoundEvent>>(`assets/${ns}/sounds.json`);
       if (soundsJson === undefined) continue;
+      let definitionsAdded = 0;
 
       for (const [event, def] of Object.entries(soundsJson)) {
         // Per-record isolation: one malformed event (null def, non-array
@@ -51,6 +66,18 @@ export const soundsStage: PipelineStage = {
             continue;
           }
           const eventId = ns === "minecraft" ? event : `${ns}:${event}`;
+          if (typeof def.subtitle === "string") {
+            ctx.report.approximated("sounds", `assets/${ns}/sounds.json → ${eventId}`, "event subtitle has no Bedrock sound_definitions field — dropped");
+          }
+          if (def.replace === true) {
+            ctx.report.approximated("sounds", `assets/${ns}/sounds.json → ${eventId}`, "replace:true merge semantics are not representable in Bedrock — event emitted standalone");
+          }
+          if (def.category === "voice") {
+            ctx.report.approximated("sounds", `assets/${ns}/sounds.json → ${eventId}`, 'Java sound category "voice" mapped to closest Bedrock category "ui"');
+          } else if (def.category !== undefined && def.category !== "" && !KNOWN_CATEGORIES.has(def.category)) {
+            ctx.report.approximated("sounds", `assets/${ns}/sounds.json → ${eventId}`, `unknown Java sound category "${String(def.category).slice(0, 40)}" mapped to "neutral"`);
+          }
+          let droppedSoundFields = 0;
           const sounds = rawSounds.map((s) => {
             const entry = typeof s === "string" ? { name: s } : s;
             if (entry === null || typeof entry !== "object" || typeof entry.name !== "string") {
@@ -58,6 +85,13 @@ export const soundsStage: PipelineStage = {
               return undefined;
             }
             const loc = parseResourceLocation(entry.name, ns);
+            const outName = `sounds/${loc.namespace}/${loc.path}`;
+            referenced.add(outName + ".ogg");
+            if (entry.type === "event") {
+              ctx.report.approximated("sounds", `assets/${ns}/sounds.json → ${eventId}`, `sound entry ${entry.name} is an event reference (type:event) — Bedrock only plays sound files`);
+              return undefined;
+            }
+            if (entry.preload !== undefined || entry.attenuation_distance !== undefined) droppedSoundFields++;
             if (!ctx.java.has(`assets/${loc.namespace}/sounds/${loc.path}.ogg`)) {
               ctx.report.approximated(
                 "sounds",
@@ -66,13 +100,21 @@ export const soundsStage: PipelineStage = {
               );
             }
             return {
-              name: `sounds/${loc.namespace}/${loc.path}`,
+              name: outName,
               ...(entry.volume !== undefined ? { volume: entry.volume } : {}),
               ...(entry.pitch !== undefined ? { pitch: entry.pitch } : {}),
               ...(entry.stream !== undefined ? { stream: entry.stream } : {}),
+              ...(typeof entry.weight === "number" ? { weight: entry.weight } : {}),
             };
           }).filter((s): s is NonNullable<typeof s> => s !== undefined);
           if (sounds.length === 0) continue;
+          if (droppedSoundFields > 0) {
+            ctx.report.approximated(
+              "sounds",
+              `assets/${ns}/sounds.json → ${eventId}`,
+              `${droppedSoundFields} sound entry field(s) (preload / attenuation_distance) have no Bedrock sound_definitions equivalent — dropped`,
+            );
+          }
           Object.defineProperty(definitions, eventId, {
             value: {
               category: mapCategory(def.category),
@@ -82,11 +124,26 @@ export const soundsStage: PipelineStage = {
             writable: true,
             configurable: true,
           });
+          definitionsAdded++;
         } catch (err) {
           ctx.report.error("sounds", `assets/${ns}/sounds.json → ${event}`, err instanceof Error ? err.message : String(err));
         }
       }
-      ctx.report.converted("sounds", `assets/${ns}/sounds.json`, ["sounds/sound_definitions.json"]);
+      if (definitionsAdded > 0) {
+        ctx.report.converted("sounds", `assets/${ns}/sounds.json`, ["sounds/sound_definitions.json"]);
+      } else {
+        ctx.report.skipped("sounds", `assets/${ns}/sounds.json`, "no convertible sound events");
+      }
+    }
+
+    // Report file copies accurately: the optimizer deletes .ogg files no event
+    // references, so claiming those converted was false (R3 stages F3-06).
+    for (const file of copied) {
+      if (referenced.has(file.to)) {
+        ctx.report.converted("sounds", file.from, [file.to]);
+      } else {
+        ctx.report.skipped("sounds", file.from, "not referenced by any sounds.json event — omitted by the optimizer");
+      }
     }
 
     if (Object.keys(definitions).length > 0) {
@@ -97,6 +154,8 @@ export const soundsStage: PipelineStage = {
     }
   },
 };
+
+const KNOWN_CATEGORIES = new Set(["master", "music", "record", "weather", "hostile", "neutral", "player", "block", "ambient", "voice"]);
 
 function mapCategory(category: string | undefined): string {
   switch (category) {

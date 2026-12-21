@@ -130,7 +130,9 @@ export const fontsStage: PipelineStage = {
     // Pass 1: collect all glyphs with their source regions.
     const placements: GlyphPlacement[] = [];
     const taken = new Set<number>(); // page<<8 | index — first definition wins
+    const consumedFontTextures = new Set<string>();
     let hiddenGlyphs = 0;
+    let placementCapHit = false;
 
     for (const ns of ctx.java.namespaces()) {
       const prefix = `assets/${ns}/font/`;
@@ -172,37 +174,62 @@ export const fontsStage: PipelineStage = {
 
           const loc = parseResourceLocation(provider.file.replace(/\.png$/, ""));
           const texPath = `assets/${loc.namespace}/textures/${loc.path}.png`;
+          consumedFontTextures.add(texPath);
           const image = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
           if (image === undefined) {
             ctx.report.skipped("fonts", path, `bitmap font texture ${provider.file} missing`);
             continue;
           }
 
-          const ascent = provider.ascent ?? 0;
+          const ascent =
+            typeof provider.ascent === "number" && Number.isFinite(provider.ascent) ? provider.ascent : 0;
           if (Math.abs(ascent) > MAX_SANE_ASCENT) {
             for (const row of chars) hiddenGlyphs += codePointCount(row);
             continue;
           }
+          const glyphHeight =
+            typeof provider.height === "number" && Number.isFinite(provider.height) && provider.height > 0
+              ? provider.height
+              : 8;
 
           const rows = chars.length;
           const cols = codePointCount(limitCodePoints(chars[0]!, MAX_CHARS_ROW_CODE_POINTS).text);
           if (cols === 0) continue;
           const cellW = Math.floor(image.width / cols);
           const cellH = Math.floor(image.height / rows);
+          if (cellW < 1 || cellH < 1) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `bitmap provider grid ${cols}x${rows} exceeds its ${image.width}x${image.height} texture — provider skipped (zero-size cells)`,
+            );
+            continue;
+          }
           let truncatedGlyphs = 0;
+          let duplicateGlyphs = 0;
+          let nonBmpGlyphs = 0;
 
           for (let row = 0; row < chars.length && placements.length < 0x10000; row++) {
             const limited = limitCodePoints(chars[row]!, MAX_CHARS_ROW_CODE_POINTS);
             if (limited.truncated) truncatedGlyphs++;
             let col = 0;
             for (const ch of limited.text) {
-              if (placements.length >= 0x10000) break;
+              if (placements.length >= 0x10000) {
+                placementCapHit = true;
+                break;
+              }
               const cp = ch.codePointAt(0)!;
               col++;
               if (cp === 0 || cp === 32) continue; // padding chars
-              if (cp > 0xffff) continue; // outside glyph page range
+              if (cp > 0xffff) {
+                nonBmpGlyphs++;
+                continue; // outside glyph page range
+              }
               const key = cp;
-              if (taken.has(key)) continue;
+              if (taken.has(key)) {
+                duplicateGlyphs++;
+                continue;
+              }
               taken.add(key);
               placements.push({
                 page: cp >> 8,
@@ -213,7 +240,7 @@ export const fontsStage: PipelineStage = {
                 w: cellW,
                 h: cellH,
                 ascent,
-                height: provider.height ?? 8,
+                height: glyphHeight,
               });
               glyphs++;
             }
@@ -223,6 +250,20 @@ export const fontsStage: PipelineStage = {
               "fonts",
               path,
               `${truncatedGlyphs} chars row(s) longer than ${MAX_CHARS_ROW_CODE_POINTS} code points were truncated`,
+            );
+          }
+          if (duplicateGlyphs > 0) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `${duplicateGlyphs} duplicate glyph codepoint(s) — the first provider definition wins (R3 LG-19)`,
+            );
+          }
+          if (nonBmpGlyphs > 0) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `${nonBmpGlyphs} non-BMP glyph(s) (above U+FFFF) cannot be placed on a Bedrock 16×16 glyph page (R3 LG-19)`,
             );
           }
           } catch (err) {
@@ -245,6 +286,24 @@ export const fontsStage: PipelineStage = {
           hiddenGlyphs = 0;
         }
       }
+    }
+    // Vanilla font sheet overrides that no provider referenced were silently
+    // dropped before (R3 LG-05): report them honestly.
+    for (const path of ctx.java.list({ prefix: "assets/", suffix: ".png" })) {
+      if (!/\/textures\/font\/[^/]+\.png$/i.test(path)) continue;
+      if (consumedFontTextures.has(path)) continue;
+      ctx.report.skipped(
+        "fonts",
+        path,
+        "vanilla font texture override without a pack font JSON provider — no Bedrock glyph-sheet mapping",
+      );
+    }
+    if (placementCapHit) {
+      ctx.report.approximated(
+        "fonts",
+        "glyph placements",
+        `glyph count reached the ${0x10000} placement limit — remaining glyphs were dropped`,
+      );
     }
     if (placements.length === 0) return;
 

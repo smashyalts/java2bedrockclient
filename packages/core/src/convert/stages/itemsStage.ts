@@ -8,7 +8,8 @@ import {
 import { resolveModel, spriteLayers, inferHostItemFromModel, type ResolvedModel } from "../../resolve/modelResolver.js";
 import { inferHostItemFromDefinition } from "../../java/definitionHost.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
-import { alphaBleed, cloneImage, compositeLayers, decodeCached, encodePng, firstFrame, tint, type RgbaImage } from "../../image/png.js";
+import { alphaBleed, cloneImage, compositeLayers, decodeCached, firstFrame, tint, type RgbaImage } from "../../image/png.js";
+import { createEncodeQueue, type EncodeJob } from "../../image/encodeQueue.js";
 import { buildGeometry } from "../../bedrock/geometry.js";
 import { buildDisplayAnimations } from "../../bedrock/animations.js";
 import { buildFlipbookRenderController, buildItemAttachable } from "../../bedrock/attachable.js";
@@ -17,11 +18,9 @@ import { frameTicks } from "../../java/mcmeta.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
 import { uniqueGeneratedName } from "../../util/generatedName.js";
 import type { JavaElement } from "../../java/model.js";
+import { safeName } from "../../naming/packNaming.js";
 
-/** Sanitize a resource location into a safe identifier chunk. */
-export function safeName(id: string): string {
-  return id.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-}
+export { safeName };
 
 /**
  * Path budgets (see {@link fitPathName}): the longest path each generated name
@@ -32,15 +31,6 @@ export function safeName(id: string): string {
 const ICON_PATH_RESERVED = "textures/geyser_custom/_rrggbb.png".length;
 /** `textures/geyser_custom/anim/<name>_99.png` — one file per held-animation frame. */
 const HELD_FRAME_PATH_RESERVED = "textures/geyser_custom/anim/_99.png".length;
-
-interface EncodeJob {
-  path: string;
-  image: RgbaImage;
-}
-
-const ENCODE_POOL_THRESHOLD = 24;
-/** Queued RGBA pixels that trigger an encode flush (~128 MB of RGBA). */
-const ENCODE_FLUSH_PIXELS = 32 * 1024 * 1024;
 
 function prettyName(id: string): string {
   const path = parseResourceLocation(id).path;
@@ -61,10 +51,32 @@ export const itemsStage: PipelineStage = {
   async run(ctx: ConversionContext): Promise<void> {
     // Detect bow-pull groups first so their models are skipped in the normal
     // legacy + modern variant extraction (they get charge-progress controllers).
-    const { groups: bowPullGroups, consumedKeys, consumedModernKeys } = extractBowPullGroups(ctx.java);
+    // Each extractor is isolated so an unexpected malformed asset cannot wipe
+    // the whole items stage (R3-F05).
+    let bowPullGroups: Awaited<ReturnType<typeof extractBowPullGroups>>["groups"] = [];
+    let consumedKeys: Set<string> | undefined;
+    let consumedModernKeys: Set<string> | undefined;
+    try {
+      const extracted = extractBowPullGroups(ctx.java);
+      bowPullGroups = extracted.groups;
+      consumedKeys = extracted.consumedKeys;
+      consumedModernKeys = extracted.consumedModernKeys;
+    } catch (err) {
+      ctx.report.error("items", "bow-pull extraction", err instanceof Error ? err.message : String(err));
+    }
     ctx.bowPullGroups = bowPullGroups;
-    const legacy = extractLegacyVariants(ctx.java, consumedKeys);
-    const modern = extractModernVariants(ctx.java, consumedModernKeys);
+    let legacy: ReturnType<typeof extractLegacyVariants> = { variants: [], unsupported: [] };
+    let modern: ReturnType<typeof extractModernVariants> = { variants: [], unsupported: [] };
+    try {
+      legacy = extractLegacyVariants(ctx.java, consumedKeys);
+    } catch (err) {
+      ctx.report.error("items", "legacy variant extraction", err instanceof Error ? err.message : String(err));
+    }
+    try {
+      modern = extractModernVariants(ctx.java, consumedModernKeys);
+    } catch (err) {
+      ctx.report.error("items", "modern variant extraction", err instanceof Error ? err.message : String(err));
+    }
     // Consolidate unsupported entries by reason — 76 identical "using_item"
     // condition skips become one report line instead of 76.
     const byReason = new Map<string, string[]>();
@@ -83,25 +95,15 @@ export const itemsStage: PipelineStage = {
 
     const variants = [...legacy.variants, ...modern.variants];
     const seen = new Set<string>();
-    const encodeJobs: EncodeJob[] = [];
-    let queuedPixels = 0;
-    const encoder = ctx.options.pngEncoder;
-    // Flush the deferred icon encodes once their RGBA passes a pixel budget.
-    // The old code buffered every icon of every variant until the whole stage
-    // ended, so a craft-pack with many large sprites could queue gigabytes
-    // (R2-03). Each variant adds at most one icon; the flush check runs after
-    // every variant.
-    const flush = async (): Promise<void> => {
-      if (encodeJobs.length === 0) return;
-      const jobs = encodeJobs.splice(0);
-      queuedPixels = 0;
-      if (encoder !== undefined && jobs.length >= ENCODE_POOL_THRESHOLD) {
-        const pngs = await encoder.encode(jobs.map((j) => j.image));
-        jobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
-      } else {
-        for (const j of jobs) ctx.bedrock.write(j.path, encodePng(j.image));
-      }
-    };
+    // Shared deferred encode queue (architecture R3): flushes within budget,
+    // falls back to in-process encoding on pool failure, never drops icons.
+    const encodeQueue = createEncodeQueue({
+      encoder: ctx.options.pngEncoder,
+      poolThreshold: ctx.limits.encodePoolThreshold,
+      flushPixels: ctx.limits.encodeFlushPixels,
+      write: (path, bytes) => ctx.bedrock.write(path, bytes),
+      onError: (source, message) => ctx.report.error("items", source, message),
+    });
     let done = 0;
     for (const variant of variants) {
       done++;
@@ -114,19 +116,16 @@ export const itemsStage: PipelineStage = {
       const dedupeKey = `${variant.baseItem ?? "?"}|${JSON.stringify(variant.source)}|${variant.model}|${JSON.stringify(variant.predicates)}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      const jobsBefore = encodeJobs.length;
+      const pending: EncodeJob[] = [];
       try {
-        convertVariant(ctx, variant, encodeJobs);
+        convertVariant(ctx, variant, pending);
       } catch (err) {
         ctx.report.error("items", `${variant.origin} → ${variant.model}`, err instanceof Error ? err.message : String(err));
       }
-      for (let i = jobsBefore; i < encodeJobs.length; i++) {
-        queuedPixels += encodeJobs[i]!.image.width * encodeJobs[i]!.image.height;
-      }
-      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
+      for (const job of pending) await encodeQueue.enqueue(job);
     }
 
-    await flush();
+    await encodeQueue.flush();
 
     ctx.progress("items", variants.length, variants.length);
   },
@@ -272,15 +271,64 @@ function convertSpriteVariant(ctx: ConversionContext, variant: ItemVariant, reso
 function readSpriteAnimation(
   ctx: ConversionContext,
   layerId: string,
-): { strip: RgbaImage; frametime: number } | undefined {
+): { strip: RgbaImage; frametime: number; frames?: { seq: number[]; unit: number } } | undefined {
   const texPath = ctx.java.assetPath("textures", layerId, ".png");
   const meta = ctx.java.readText(texPath + ".mcmeta");
   if (meta === undefined) return undefined;
   const strip = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
   // A flipbook strip is a vertical column of square frames.
   if (strip === undefined || strip.height <= strip.width) return undefined;
-  const parsed = parseLenientJson<{ animation?: { frametime?: number } }>(meta);
-  return { strip, frametime: frameTicks(parsed?.animation?.frametime) };
+  const parsed = parseLenientJson<{
+    animation?: { frametime?: number; frames?: (number | { index?: number; time?: number })[] };
+  }>(meta);
+  const frametime = frameTicks(parsed?.animation?.frametime);
+  return {
+    strip,
+    frametime,
+    frames: spriteAnimationSequence(parsed?.animation?.frames, Math.floor(strip.height / strip.width), frametime),
+  };
+}
+
+/**
+ * Expand an mcmeta `frames` array (order, repeats, per-frame time) into a tick
+ * grid. Returns undefined when absent/invalid so the caller keeps every strip
+ * frame once at the base frametime.
+ */
+function spriteAnimationSequence(
+  raw: unknown,
+  stripCount: number,
+  baseTime: number,
+): { seq: number[]; unit: number } | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const entries: { index: number; ticks: number }[] = [];
+  for (const f of raw) {
+    if (typeof f === "number") {
+      if (Number.isInteger(f) && f >= 0) entries.push({ index: Math.min(f, stripCount - 1), ticks: baseTime });
+    } else if (f !== null && typeof f === "object") {
+      const obj = f as { index?: unknown; time?: unknown };
+      if (typeof obj.index === "number" && Number.isInteger(obj.index) && obj.index >= 0) {
+        entries.push({ index: Math.min(obj.index, stripCount - 1), ticks: frameTicks(obj.time ?? baseTime) });
+      }
+    }
+  }
+  if (entries.length === 0) return undefined;
+  let unit = entries[0]!.ticks;
+  for (const e of entries) {
+    let a = unit;
+    let b = e.ticks;
+    while (b !== 0) [a, b] = [b, a % b];
+    unit = a;
+  }
+  unit = Math.max(1, unit);
+  const seq: number[] = [];
+  for (const e of entries) {
+    for (let i = 0; i < e.ticks / unit; i++) seq.push(e.index);
+  }
+  // Cap here as well: a crafted `time` (1000) on 1024 frames would otherwise
+  // build a million-entry array before the caller's cap (R3 stages F3-04).
+  const MAX_SEQ = 200;
+  if (seq.length > MAX_SEQ) return { seq: seq.slice(0, MAX_SEQ), unit };
+  return { seq, unit };
 }
 
 /**
@@ -294,7 +342,7 @@ function emitHeldSpriteAnimation(
   ctx: ConversionContext,
   identifier: string,
   iconName: string,
-  anim: { strip: RgbaImage; frametime: number },
+  anim: { strip: RgbaImage; frametime: number; frames?: { seq: number[]; unit: number } },
   resolved: ResolvedModel,
   encodeJobs: EncodeJob[],
 ): string | undefined {
@@ -306,23 +354,46 @@ function emitHeldSpriteAnimation(
   // not the JSON files below — set how much of the name survives here.
   const name = fitPathName(iconName, HELD_FRAME_PATH_RESERVED);
 
-  // One texture per frame; frame 0 is the attachable's `default`.
+  // MCmeta `frames` (order / repeats / per-frame time) expanded to a tick
+  // grid; capped so the flat 2-digit filename suffix `_99` stays in budget
+  // and a crafted strip cannot queue unbounded frames (R3 stages F3-04).
+  const sequence =
+    anim.frames !== undefined && anim.frames.seq.length > 0
+      ? anim.frames.seq
+      : Array.from({ length: count }, (_, i) => i);
+  const frameUnit = anim.frames?.unit ?? anim.frametime;
+  const MAX_HELD_FRAMES = 100;
+  const capNote = sequence.length > MAX_HELD_FRAMES;
+  const frames = sequence.slice(0, MAX_HELD_FRAMES);
+  const usedIndices = [...new Set(frames)];
+  const slotOf = new Map(usedIndices.map((idx, slot) => [idx, slot]));
+  if (capNote) {
+    ctx.report.approximated(
+      "items",
+      identifier,
+      `held animation truncated to ${MAX_HELD_FRAMES} of ${sequence.length} tick frames`,
+    );
+  }
+
+  // One texture per distinct source frame (repeated/out-of-order frames share).
   const shortnames = ["default"];
   const extraTextures: Record<string, string> = {};
   const frameBase = `textures/geyser_custom/anim/${name}`;
-  for (let i = 0; i < count; i++) {
+  for (let slot = 0; slot < usedIndices.length; slot++) {
+    const i = usedIndices[slot]!;
     const frame: RgbaImage = {
       width: size,
       height: size,
       data: anim.strip.data.slice(i * size * size * 4, (i + 1) * size * size * 4),
     };
     alphaBleed(frame);
-    encodeJobs.push({ path: `${frameBase}_${i}.png`, image: frame });
-    if (i > 0) {
-      extraTextures[`frame${i}`] = `${frameBase}_${i}`;
-      shortnames.push(`frame${i}`);
+    encodeJobs.push({ path: `${frameBase}_${slot}.png`, image: frame });
+    if (slot > 0) {
+      extraTextures[`frame${slot}`] = `${frameBase}_${slot}`;
+      shortnames.push(`frame${slot}`);
     }
   }
+  const orderedShortnames = frames.map((idx) => shortnames[slotOf.get(idx)!]!);
 
   // Flat card: one thin element carrying the sprite on both faces, run through
   // the normal geometry builder so it gets the standard item bone chain.
@@ -344,10 +415,10 @@ function emitHeldSpriteAnimation(
   ctx.bedrock.writeJson(fitFilePath("animations/geyser_custom/", `${name}_held`, ".animation.json"), anims.file);
 
   const renderController = `controller.render.gc_${name}_held`;
-  const fps = 20 / anim.frametime;
+  const fps = 20 / frameUnit;
   ctx.bedrock.writeJson(
     fitFilePath("render_controllers/geyser_custom/", `${name}_held`, ".render_controllers.json"),
-    buildFlipbookRenderController({ id: renderController, frameShortnames: shortnames, fps }),
+    buildFlipbookRenderController({ id: renderController, frameShortnames: orderedShortnames, fps }),
   );
 
   ctx.bedrock.writeJson(
@@ -362,7 +433,7 @@ function emitHeldSpriteAnimation(
       renderController,
     }),
   );
-  return `held animation: ${count} frames @ ${fps.toFixed(1)} fps (icon stays first-frame)`;
+  return `held animation: ${frames.length} frames @ ${fps.toFixed(1)} fps (icon stays first-frame)`;
 }
 
 /** Registers a Geyser v2 mapping entry for the variant. */

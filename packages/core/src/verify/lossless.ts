@@ -93,7 +93,27 @@ const CONVENTION_FILES = ["pack_icon.png"];
 const TEXTURE_REF = /^textures\/[^"]+$/;
 
 export function verifyLosslessPacks(reference: Uint8Array, optimized: Uint8Array): LosslessReport {
-  return verifyLossless(readZipDetailed(reference).vfs, readZipDetailed(optimized).vfs);
+  const refZip = readZipDetailed(reference);
+  const optZip = readZipDetailed(optimized);
+  const report = verifyLossless(refZip.vfs, optZip.vfs);
+  // An entry the reader could not extract is a file missing from the
+  // comparison. Silently dropping it would let an optimizer deletion hide
+  // behind a corrupt entry (R3 area-1 F9).
+  for (const [side, result] of [
+    ["reference", refZip],
+    ["optimized", optZip],
+  ] as const) {
+    for (const failed of result.failed) {
+      report.issues.push({
+        kind: "undecodable",
+        path: failed.name,
+        detail: `${side} archive entry could not be read: ${failed.reason}`,
+      });
+      report.stats[side === "reference" ? "referenceFiles" : "optimizedFiles"]++;
+    }
+  }
+  report.ok = report.issues.length === 0;
+  return report;
 }
 
 export function verifyLossless(ref: VirtualFs, opt: VirtualFs): LosslessReport {
@@ -180,7 +200,7 @@ function removalAllowed(
   path: string,
   ref: VirtualFs,
   refPixels: PixelIndex,
-  textureRefs: Set<string>,
+  textureRefs: { refs: Set<string>; complete: boolean },
   soundRefs: Set<string>,
   optPixelSet: Set<string>,
 ): "dead-texture" | "dead-sound" | "merged" | string {
@@ -189,7 +209,8 @@ function removalAllowed(
     if (CONVENTION_TEXTURE_ROOTS.some((root) => path.startsWith(root))) {
       return "under a texture root Bedrock loads by path";
     }
-    if (!textureRefs.has(stripPng(path))) return "dead-texture";
+    if (!textureRefs.complete) return "texture reference scan was truncated (deep JSON); cannot prove texture is dead";
+    if (!textureRefs.refs.has(stripPng(path))) return "dead-texture";
     // Referenced: only allowed if an identical texture survives. Whether every
     // reference was actually redirected to it is the JSON comparison's job.
     const key = refPixels.key(path);
@@ -205,15 +226,17 @@ function removalAllowed(
 }
 
 /** Every string in any JSON that looks like a texture path, extension stripped. */
-function collectTextureRefs(vfs: VirtualFs): Set<string> {
+function collectTextureRefs(vfs: VirtualFs): { refs: Set<string>; complete: boolean } {
   const refs = new Set<string>();
-  for (const path of vfs.list({ suffix: ".json" })) {
+  let complete = true;
+  for (const path of vfs.list()) {
+    if (!path.toLowerCase().endsWith(".json")) continue;
     const value = parseLenientJson(vfs.readText(path) ?? "");
-    walkStrings(value, (s) => {
+    if (!walkStrings(value, (s) => {
       if (TEXTURE_REF.test(s)) refs.add(stripPng(s));
-    });
+    })) complete = false;
   }
-  return refs;
+  return { refs, complete };
 }
 
 function collectSoundRefs(vfs: VirtualFs): Set<string> {
@@ -225,14 +248,28 @@ function collectSoundRefs(vfs: VirtualFs): Set<string> {
   return refs;
 }
 
-function walkStrings(value: unknown, visit: (s: string) => void, depth = 0): void {
-  // Depth cap: deep JSON must not overflow the stack in the verifier.
-  if (depth > 200) return;
-  if (typeof value === "string") visit(value);
-  else if (Array.isArray(value)) for (const v of value) walkStrings(v, visit, depth + 1);
-  else if (value !== null && typeof value === "object") {
-    for (const v of Object.values(value as Record<string, unknown>)) walkStrings(v, visit, depth + 1);
+function walkStrings(value: unknown, visit: (s: string) => void, depth = 0): boolean {
+  // Depth cap: deep JSON must not overflow the stack in the verifier. Returns
+  // false when the walk was truncated so callers can fail closed instead of
+  // treating a deeply referenced texture as dead (R3 area-1 F3).
+  if (depth > 200) return false;
+  if (typeof value === "string") {
+    visit(value);
+    return true;
   }
+  if (Array.isArray(value)) {
+    let complete = true;
+    for (const v of value) if (!walkStrings(v, visit, depth + 1)) complete = false;
+    return complete;
+  }
+  if (value !== null && typeof value === "object") {
+    let complete = true;
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      if (!walkStrings(v, visit, depth + 1)) complete = false;
+    }
+    return complete;
+  }
+  return true;
 }
 
 /**
@@ -244,8 +281,15 @@ function walkStrings(value: unknown, visit: (s: string) => void, depth = 0): voi
 function canonicalJson(text: string, pixels: PixelIndex): string | undefined {
   const value = parseLenientJson(text.replace(/^﻿/, ""));
   if (value === undefined) return undefined;
+  let tooDeep = false;
   const canon = (v: unknown, depth = 0): unknown => {
-    if (depth > 200) return "<too-deep>";
+    // Fail closed: returning a shared marker for both sides let deep writes
+    // and removals compare equal (R3 area-1 F3). Flagging the truncation makes
+    // the whole document unverifiable, reported as an issue when bytes differ.
+    if (depth > 200) {
+      tooDeep = true;
+      return null;
+    }
     if (typeof v === "string") {
       if (!TEXTURE_REF.test(v)) return v;
       const path = stripPng(v) + ".png";
@@ -261,7 +305,9 @@ function canonicalJson(text: string, pixels: PixelIndex): string | undefined {
     }
     return v;
   };
-  return JSON.stringify(canon(value));
+  const normalized = canon(value);
+  if (tooDeep) return undefined;
+  return JSON.stringify(normalized);
 }
 
 function firstDifference(a: string, b: string): string {

@@ -1,7 +1,7 @@
 import type { ConversionContext, PipelineStage } from "../context.js";
 import { remapVanillaTexture } from "../../data/vanillaTextureMap.js";
 import { parseLenientJson } from "../../java/json.js";
-import { terrainTextureKey } from "./blocksStage.js";
+import { terrainTextureKey } from "../../naming/packNaming.js";
 import { frameTicks } from "../../java/mcmeta.js";
 
 interface McmetaAnimation {
@@ -55,7 +55,7 @@ function buildFlipbookTiming(anim: NonNullable<McmetaAnimation["animation"]>): F
   for (const f of sourceFrames) {
     if (typeof f === "number") {
       if (Number.isFinite(f) && f >= 0) parsed.push({ index: Math.trunc(f), time: uniform });
-    } else if (f !== null && typeof f === "object" && Number.isFinite(f.index)) {
+    } else if (f !== null && typeof f === "object" && typeof f.index === "number" && Number.isFinite(f.index) && f.index >= 0) {
       const t = typeof f.time === "number" && Number.isFinite(f.time) ? Math.max(1, Math.round(f.time)) : uniform;
       parsed.push({ index: Math.trunc(f.index), time: t });
     }
@@ -168,7 +168,9 @@ export const flipbooksStage: PipelineStage = {
           }
           const { entry, note } = buildEntry(meta.animation, registered.textures, atlasTile);
           flipbooks.push(entry);
-          ctx.report.converted("flipbooks", path, ["textures/flipbook_textures.json", ...(note ? [note] : [])]);
+          const degraded = note !== undefined && /uniform frametime used|malformed|truncated/.test(note);
+          if (degraded) ctx.report.approximated("flipbooks", path, note!, ["textures/flipbook_textures.json"]);
+          else ctx.report.converted("flipbooks", path, ["textures/flipbook_textures.json", ...(note ? [note] : [])]);
         } else if (!texturePath.includes("/textures/item/")) {
           // Suppress the skip report if the geometry stage already handles this
           // texture via its render controller (3D item animations).
@@ -194,7 +196,9 @@ export const flipbooksStage: PipelineStage = {
       const atlasTile = remap.outputPath.slice("textures/blocks/".length, -".png".length);
       const { entry, note } = buildEntry(meta.animation, remap.outputPath.slice(0, -".png".length), atlasTile);
       flipbooks.push(entry);
-      ctx.report.converted("flipbooks", path, ["textures/flipbook_textures.json", ...(note ? [note] : [])]);
+      const degraded = note !== undefined && /uniform frametime used|malformed|truncated/.test(note);
+      if (degraded) ctx.report.approximated("flipbooks", path, note!, ["textures/flipbook_textures.json"]);
+      else ctx.report.converted("flipbooks", path, ["textures/flipbook_textures.json", ...(note ? [note] : [])]);
       } catch (err) {
         ctx.report.error("flipbooks", path, err instanceof Error ? err.message : String(err));
       }

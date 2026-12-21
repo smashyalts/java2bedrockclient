@@ -185,13 +185,25 @@ export const optimizeStage: PipelineStage = {
         }
       }
       if (decoded.length === 0) continue;
-      const encoded =
-        encoder !== undefined && decoded.length >= ENCODE_POOL_MIN
-          ? await encoder.encode(decoded.map((d) => d.image))
-          : decoded.map((d) => encodePng(d.image));
+      let encoded: (Uint8Array | undefined)[] | undefined;
+      if (encoder !== undefined && decoded.length >= ENCODE_POOL_MIN) {
+        try {
+          encoded = await encoder.encode(decoded.map((d) => d.image));
+        } catch {
+          encoded = undefined;
+        }
+      }
       decoded.forEach((d, j) => {
-        if (encoded[j]!.length < d.origLen) {
-          ctx.bedrock.write(d.path, encoded[j]!);
+        let bytes = encoded?.[j];
+        if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+          try {
+            bytes = encodePng(d.image);
+          } catch {
+            return; // keep the original file untouched
+          }
+        }
+        if (bytes.length < d.origLen) {
+          ctx.bedrock.write(d.path, bytes);
           reencoded++;
         }
       });
@@ -207,7 +219,11 @@ export const optimizeStage: PipelineStage = {
         if (text === undefined) continue;
         const value = parseLenientJson(text);
         if (value === undefined) continue; // never corrupt a file we can't parse
-        ctx.bedrock.writeText(path, JSON.stringify(rewriteStrings(value, rewrites)));
+        const state = { changed: false };
+        const rewritten = rewriteStrings(value, rewrites, state);
+        // Only write files whose text actually changed (R3 perf): rewriting all
+        // JSON on every merge re-minified and re-encoded every manifest.
+        if (state.changed) ctx.bedrock.writeText(path, JSON.stringify(rewritten));
       }
     }
 
@@ -400,12 +416,21 @@ function formatBytes(n: number): string {
 }
 
 /** Recursively replace string values that exactly match a rewritten texture path. */
-function rewriteStrings(value: unknown, rewrites: Map<string, string>): unknown {
+function rewriteStrings(
+  value: unknown,
+  rewrites: Map<string, string>,
+  state?: { changed: boolean },
+): unknown {
   if (typeof value === "string") {
-    return rewrites.get(value) ?? value;
+    const hit = rewrites.get(value);
+    if (hit !== undefined) {
+      if (state !== undefined) state.changed = true;
+      return hit;
+    }
+    return value;
   }
   if (Array.isArray(value)) {
-    return value.map((v) => rewriteStrings(v, rewrites));
+    return value.map((v) => rewriteStrings(v, rewrites, state));
   }
   if (value !== null && typeof value === "object") {
     // Null prototype + defineProperty so a literal "__proto__" key survives
@@ -413,8 +438,10 @@ function rewriteStrings(value: unknown, rewrites: Map<string, string>): unknown 
     // (or, with plain assignment, replacing the object's prototype).
     const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      Object.defineProperty(out, k, {
-        value: rewriteStrings(v, rewrites),
+      const hit = rewrites.get(k);
+      if (hit !== undefined && state !== undefined) state.changed = true;
+      Object.defineProperty(out, hit ?? k, {
+        value: rewriteStrings(v, rewrites, state),
         enumerable: true,
         writable: true,
         configurable: true,

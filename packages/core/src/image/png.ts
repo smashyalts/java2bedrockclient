@@ -3,6 +3,7 @@ import UPNG from "upng-js";
 import { zlibSync } from "fflate";
 import { Inflate as PakoInflate } from "pako";
 import { DecompressionLimitError, unzlibBounded } from "../io/inflate.js";
+import { DEFAULT_LIMITS } from "../policy.js";
 import { timeOp } from "../report/timings.js";
 import { crc32 } from "../util/crc32.js";
 import type { ImageCache } from "./textureCache.js";
@@ -180,10 +181,63 @@ interface PngChunks {
  * Throws when the file is not a valid, size-bounded PNG. Exported for the
  * lossless verifier, which keeps UPNG for its 16-bit output.
  */
+/** Cap on an inflated ancillary PNG text/profile chunk (iCCP, zTXt, iTXt). */
+const MAX_PNG_ANCILLARY_BYTES = DEFAULT_LIMITS.pngAncillaryBytes;
+
+/**
+ * Bound-inflate every compressed ancillary chunk before a decoder sees it.
+ * Only iCCP / zTXt / compressed iTXt carry zlib streams; unknown chunks pass.
+ */
+function assertAncillaryWithinLimit(bytes: Uint8Array): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const end = offset + 12 + length;
+    if (end > bytes.length) return; // malformed; the IDAT check/decoder reports it
+    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
+    const data = bytes.subarray(offset + 8, offset + 8 + length);
+    try {
+      if (type === "iCCP") {
+        const nul = data.indexOf(0);
+        if (nul >= 0 && nul + 2 < data.length) {
+          unzlibBounded(data.subarray(nul + 2), MAX_PNG_ANCILLARY_BYTES, "PNG iCCP profile");
+        }
+      } else if (type === "zTXt") {
+        const nul = data.indexOf(0);
+        if (nul >= 0 && nul + 2 <= data.length) {
+          unzlibBounded(data.subarray(nul + 2), MAX_PNG_ANCILLARY_BYTES, "PNG zTXt text");
+        }
+      } else if (type === "iTXt") {
+        const nul = data.indexOf(0);
+        if (nul >= 0 && nul + 3 <= data.length && data[nul + 1] === 1) {
+          // keyword\0 compFlag compMethod language\0 translated\0 text
+          let p = nul + 3;
+          const langEnd = data.indexOf(0, p);
+          p = langEnd < 0 ? data.length : langEnd + 1;
+          const transEnd = data.indexOf(0, p);
+          p = transEnd < 0 ? data.length : transEnd + 1;
+          if (p < data.length) unzlibBounded(data.subarray(p), MAX_PNG_ANCILLARY_BYTES, "PNG iTXt text");
+        }
+      }
+    } catch (err) {
+      if (err instanceof DecompressionLimitError) {
+        throw new Error(`PNG ${type} chunk expands past the ${MAX_PNG_ANCILLARY_BYTES} byte limit (refusing possible decompression bomb)`);
+      }
+      // Corrupt ancillary stream: let the decoder decide, as long as it was bounded.
+    }
+    offset = end;
+    if (type === "IEND") break;
+  }
+}
+
 export function precheckPngBytes(bytes: Uint8Array): PngHeader {
   const header = readPngHeader(bytes);
   if (header === undefined) throw new Error("not a PNG file, or its first chunk is not a valid IHDR");
   assertPngSize(header);
+  // fast-png also inflates ancillary text/profile chunks (iCCP/zTXt/iTXt) with
+  // unbounded pako. Validate those streams now too, fail-closed (R3 perf).
+  assertAncillaryWithinLimit(bytes);
   const idat = collectIdatChunks(bytes);
   try {
     assertPngIdatWithinLimit(idat, header, pngRawLimit(header));
@@ -273,9 +327,18 @@ export function sanitizePng(bytes: Uint8Array): Uint8Array {
 function adler32(bytes: Uint8Array): number {
   let a = 1;
   let b = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    a = (a + bytes[i]!) % 65521;
-    b = (b + a) % 65521;
+  // Deferred modulus: NMAX = 5552 is the largest run that cannot overflow a
+  // 32-bit accumulator (per zlib's adler32). One modulo per 5552 bytes instead
+  // of two per byte took a 512² PNG from 4.9 ms to sub-millisecond (R3 perf).
+  let i = 0;
+  while (i < bytes.length) {
+    const end = Math.min(i + 5552, bytes.length);
+    for (; i < end; i++) {
+      a += bytes[i]!;
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
   }
   return ((b << 16) | a) >>> 0;
 }
@@ -283,16 +346,16 @@ function adler32(bytes: Uint8Array): number {
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 /** Largest side length accepted for any decoded PNG. */
-export const MAX_PNG_DIM = 16384;
+export const MAX_PNG_DIM = DEFAULT_LIMITS.pngDim;
 /** Largest pixel count accepted for any decoded PNG (32 Mpx ≈ 128 MB RGBA). */
-export const MAX_PNG_PIXELS = 32 * 1024 * 1024;
+export const MAX_PNG_PIXELS = DEFAULT_LIMITS.pngPixels;
 /**
  * Fallback inflate cap when a PNG's IHDR is unreadable. Also covers a valid
  * 16-bit RGBA image at the full 32 Mpx cap: 8 bytes/pixel + one filter byte
  * per row (16384×2048 → 268,437,504 bytes, which the old 256 MiB cap wrongly
  * rejected as a bomb, R2-31).
  */
-const MAX_PNG_RAW_BYTES = 9 * MAX_PNG_PIXELS + 64 * 1024;
+const MAX_PNG_RAW_BYTES = DEFAULT_LIMITS.pngRawBytes;
 
 export interface PngHeader {
   width: number;

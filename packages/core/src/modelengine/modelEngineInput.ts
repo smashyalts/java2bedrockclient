@@ -6,7 +6,6 @@ import { bbmodelToAnimations } from "./bbmodelAnimation.js";
 import { avoidWindowsDeviceName } from "../util/own.js";
 import { fitPathName } from "../util/packPath.js";
 import { fastHashString } from "../util/hash.js";
-import { makeUnique } from "../util/unique.js";
 
 /**
  * Scan an uploaded bundle for Blockbench `.bbmodel` files (ModelEngine /
@@ -40,8 +39,8 @@ interface ModelConfig {
   binding_bones?: Record<string, string[]>;
 }
 
-/** Sanitised model ids are capped to this many characters (see fitModelId). */
-const MAX_MODEL_ID_CHARS = 40;
+/** Sanitised model ids are capped so `input/<id>/<id>.animation.json` ≤ 79 chars. */
+const MAX_MODEL_ID_CHARS = 28;
 /** Total files one conversion's `modelengine_input.zip` may contain. */
 const MAX_MODELENGINE_FILES = 16_384;
 
@@ -55,24 +54,28 @@ export function buildModelEngineInput(sources: VirtualFs | VirtualFs[]): ModelEn
   const result: ModelEngineResult = { files: new Map(), models: [], failed: [], approximations: [] };
   const usedIds = new Set<string>();
   const seenSourcePaths = new Set<string>();
-  const uniqueModelId = makeUnique(usedIds);
 
-  for (const vfs of Array.isArray(sources) ? sources : [sources]) {
-    scanVfs(vfs, result, uniqueModelId, seenSourcePaths);
+  const list = Array.isArray(sources) ? sources : [sources];
+  for (let si = 0; si < list.length; si++) {
+    scanVfs(list[si]!, si, result, usedIds, seenSourcePaths);
   }
   return result;
 }
 
 function scanVfs(
   vfs: VirtualFs,
+  sourceIndex: number,
   result: ModelEngineResult,
-  uniqueModelId: (base: string) => string,
+  usedIds: Set<string>,
   seenSourcePaths: Set<string>,
 ): void {
   const encoder = new TextEncoder();
   for (const path of vfs.list({ suffix: ".bbmodel" })) {
-    if (seenSourcePaths.has(path)) continue;
-    seenSourcePaths.add(path);
+    // Key by source too: a blueprint with the same relative path in a config
+    // zip and the main pack is a different model, not a duplicate.
+    const seenKey = `${sourceIndex}:${path}`;
+    if (seenSourcePaths.has(seenKey)) continue;
+    seenSourcePaths.add(seenKey);
     // Per-model isolation covers EVERYTHING below, including the JSON parse
     // and the sanitised id: a non-string `name`, deeply nested JSON or an
     // absurdly long name used to throw out of buildModelEngineInput (which
@@ -87,7 +90,11 @@ function scanVfs(
         continue;
       }
       const rawName = typeof model.name === "string" && model.name.length > 0 ? model.name : baseName(path);
-      const modelId = uniqueModelId(fitModelId(sanitizeId(rawName)));
+      const baseId = fitModelId(sanitizeId(rawName));
+      let modelId = baseId;
+      let suffix = 2;
+      while (usedIds.has(modelId)) modelId = fitModelId(`${baseId}_${suffix++}`);
+      usedIds.add(modelId);
       const identifier = `geometry.${modelId}`;
       const notes: string[] = [];
       const { geometry, boneNames, boneTextures } = bbmodelToGeometry(model, identifier, notes);
@@ -106,9 +113,20 @@ function scanVfs(
       // both collapsing into a single config entry. Uniquify like model ids and
       // bone names already do, then fit the path budget (R2-14).
       const usedTextureNames = new Set<string>();
-      const uniqueTextureName = makeUnique(usedTextureNames);
       const textureBudget = `input/${modelId}/.png`.length;
-      for (const tex of textures) tex.name = fitPathName(uniqueTextureName(tex.name), textureBudget);
+      const fitTextureName = (raw: string): string =>
+        fitPathName(raw.length > 0 ? raw : "texture", textureBudget) || "texture";
+      // Fit BEFORE uniquifying: fitting can truncate two distinct long names to
+      // the same budgeted name, which silently overwrote the first texture
+      // (R3-F04). Allocate over the fitted strings instead.
+      const allocateTextureName = (raw: string): string => {
+        const fitted = fitTextureName(raw);
+        let name = fitted;
+        let n = 2;
+        while (usedTextureNames.has(name)) name = fitTextureName(`${fitted}_${n++}`);
+        usedTextureNames.add(name);
+        return name;
+      };
       /** bbmodel texture index → extracted texture (the list is compacted). */
       const byIndex = new Map(textures.map((t) => [t.index, t]));
       // Null-prototype records: a texture named "constructor" must not resolve
@@ -118,10 +136,13 @@ function scanVfs(
       const resW = finitePositive(model.resolution?.width, 16);
       const resH = finitePositive(model.resolution?.height, 16);
       for (const tex of textures) {
+        tex.name = allocateTextureName(tex.name);
         pending.set(`${dir}/${tex.name}.png`, tex.bytes);
-        // UVs are authored in the model's resolution space; tell the extension so
-        // it doesn't fall back to a 16×16 assumption on HD textures.
-        perTextureUvSize[tex.name] = [resW, resH];
+        // UVs are authored in the model's own resolution, or per-texture when
+        // the texture declares width/height (HD textures differ from the model
+        // resolution; the old code used model resolution for every texture —
+        // LG-11).
+        perTextureUvSize[tex.name] = [finitePositive(tex.width, resW), finitePositive(tex.height, resH)];
         if (tex.animated) {
           // Blockbench animated textures are a vertical strip of square frames,
           // with frame_time in ticks — the extension wants frames per second and
@@ -129,11 +150,14 @@ function scanVfs(
           // cannot ask the extension for a billion frames.
           const frames = Math.min(1024, Math.max(1, Math.floor(tex.height / Math.max(1, tex.width))));
           const frameTime = Number.isFinite(tex.frameTime) && tex.frameTime > 0 ? tex.frameTime : 1;
-          animTextures[tex.name] = { fps: 20 / frameTime, frames };
+          const fps = 20 / frameTime;
+          // Clamp: a subnormal frame_time yields Infinity (JSON null) or 0.
+          const fpsSafe = Number.isFinite(fps) && fps > 0 ? Math.min(1000, Math.max(0.001, fps)) : 20;
+          animTextures[tex.name] = { fps: fpsSafe, frames };
         }
       }
 
-      // binding_bones: which bones each texture is applied to. Only emit when the
+      // binding_bones: which bones each texture is applied to.
       // model has >1 texture (multi-texture); single-texture defaults to all bones
       // in the extension. Map texture index → name via the textures list order.
       const config: ModelConfig = { per_texture_uv_size: perTextureUvSize, anim_textures: animTextures };

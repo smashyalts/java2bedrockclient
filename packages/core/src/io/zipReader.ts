@@ -1,4 +1,5 @@
-import { inflateRawBounded } from "./inflate.js";
+import { DecompressionLimitError, inflateRawBounded } from "./inflate.js";
+import { DEFAULT_LIMITS } from "../policy.js";
 import { safeReportText, sanitizeMemberName } from "./pathSafe.js";
 
 /**
@@ -32,11 +33,11 @@ const LOCAL_SIG = 0x04034b50;
 const ZIP64_EOCD_SIG = 0x06064b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
 /** Refuse to inflate more than this for one entry. */
-export const MAX_ENTRY_SIZE = 128 * 1024 * 1024;
+export const MAX_ENTRY_SIZE = DEFAULT_LIMITS.zipEntryBytes;
 /** Total uncompressed bytes one archive may expand to (zip-bomb budget). */
-export const MAX_TOTAL_UNCOMPRESSED = 512 * 1024 * 1024;
+export const MAX_TOTAL_UNCOMPRESSED = DEFAULT_LIMITS.zipArchiveBytes;
 /** Central-directory entry cap (ZIP64 archives can claim billions). */
-const MAX_ZIP_ENTRIES = 200_000;
+const MAX_ZIP_ENTRIES = DEFAULT_LIMITS.zipEntries;
 
 export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): ZipReadResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -102,14 +103,26 @@ export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): 
   for (let i = 0; i < totalEntries && ptr + 46 <= bytes.length; i++) {
     if (view.getUint32(ptr, true) !== CDIR_SIG) break;
     const method = view.getUint16(ptr + 10, true);
-    const compressedSize = view.getUint32(ptr + 20, true);
-    const uncompressedSize = view.getUint32(ptr + 24, true);
+    let compressedSize = view.getUint32(ptr + 20, true);
+    let uncompressedSize = view.getUint32(ptr + 24, true);
     const nameLength = view.getUint16(ptr + 28, true);
     const extraLength = view.getUint16(ptr + 30, true);
     const commentLength = view.getUint16(ptr + 32, true);
-    const localOffset = view.getUint32(ptr + 42, true) + shift;
+    let localOffset = view.getUint32(ptr + 42, true) + shift;
     const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLength));
-    ptr += 46 + nameLength + extraLength + commentLength;
+    const extraStart = ptr + 46 + nameLength;
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || view.getUint32(ptr + 42, true) === 0xffffffff) {
+      const z = zip64EntrySizes(view, bytes, extraStart, extraLength, uncompressedSize, compressedSize, view.getUint32(ptr + 42, true));
+      uncompressedSize = z.uncompressedSize;
+      compressedSize = z.compressedSize;
+      if (z.localOffset !== 0xffffffff) localOffset = z.localOffset + shift;
+      if (compressedSize > MAX_ENTRY_SIZE || localOffset < 0) {
+        result.failed.push({ name: safeReportText(rawName, 200), reason: "ZIP64 sizes exceed the supported entry limit" });
+        ptr += 46 + nameLength + extraLength + commentLength;
+        continue;
+      }
+    }
+    ptr = extraStart + extraLength + commentLength;
 
     if (rawName.endsWith("/") || rawName.length === 0) continue; // directory
     // Reject `..`, absolute/drive paths, Windows-unsafe names BEFORE reading
@@ -119,11 +132,14 @@ export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): 
       result.failed.push({ name: safeReportText(rawName, 200), reason: "unsafe path in archive member name" });
       continue;
     }
-    if (seen.has(name)) continue; // duplicate entry (protection trick) — first wins
-    seen.add(name);
+    // Case-insensitive duplicate protection (Windows/macOS extractors treat
+    // `A.png` and `a.png` as the same file) (R3 F7).
+    const seenKey = name.toLowerCase();
+    if (seen.has(seenKey)) continue; // duplicate entry — first wins
 
     try {
       const data = extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize, budget);
+      seen.add(seenKey);
       result.entries.push({ name, data });
     } catch (err) {
       result.failed.push({
@@ -137,6 +153,41 @@ export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): 
     throw new Error("no readable entries in zip");
   }
   return result;
+}
+
+/** Parse ZIP64 extended-information extra field values for a central entry. */
+function zip64EntrySizes(
+  view: DataView,
+  bytes: Uint8Array,
+  extraStart: number,
+  extraLength: number,
+  uncompressedSize: number,
+  compressedSize: number,
+  localOffset: number,
+): { uncompressedSize: number; compressedSize: number; localOffset: number } {
+  const end = Math.min(bytes.length, extraStart + extraLength);
+  let p = extraStart;
+  while (p + 4 <= end) {
+    const id = view.getUint16(p, true);
+    const size = view.getUint16(p + 2, true);
+    const dataStart = p + 4;
+    if (dataStart + size > end) break;
+    if (id === 0x0001) {
+      let q = dataStart;
+      const read64 = (): number | undefined => {
+        if (q + 8 > dataStart + size) return undefined;
+        const v = view.getBigUint64(q, true);
+        q += 8;
+        return v > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(v);
+      };
+      if (uncompressedSize === 0xffffffff) uncompressedSize = read64() ?? uncompressedSize;
+      if (compressedSize === 0xffffffff) compressedSize = read64() ?? compressedSize;
+      if (localOffset === 0xffffffff) localOffset = read64() ?? localOffset;
+      break;
+    }
+    p = dataStart + size;
+  }
+  return { uncompressedSize, compressedSize, localOffset };
 }
 
 function extractEntry(
@@ -175,17 +226,26 @@ function extractEntry(
   budget.remaining -= allowance;
 
   const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
-  if (method === 0) {
-    if (compressedSize > allowance) throw new Error(`stored entry exceeds the ${allowance} byte decompression budget`);
-    budget.remaining += allowance - compressedSize;
-    return compressed.slice();
+  try {
+    if (method === 0) {
+      if (compressedSize > allowance) throw new Error(`stored entry exceeds the ${allowance} byte decompression budget`);
+      budget.remaining += allowance - compressedSize;
+      return compressed.slice();
+    }
+    if (method === 8) {
+      const data = inflateRawBounded(compressed, allowance, `zip entry ${safeReportText(name, 80)}`);
+      budget.remaining += allowance - data.length;
+      return data;
+    }
+    throw new Error(`unsupported compression method ${method}`);
+  } catch (err) {
+    // Only an actual decompression limit hit may keep the charge (the entry
+    // could have produced the full allowance). Corrupt deflate, unsupported
+    // methods and oversized stored entries must refund it, or four tiny bad
+    // entries can drain a shared 512 MiB budget (R3 area-1 F1).
+    if (!(err instanceof DecompressionLimitError)) budget.remaining += allowance;
+    throw err;
   }
-  if (method === 8) {
-    const data = inflateRawBounded(compressed, allowance, `zip entry ${safeReportText(name, 80)}`);
-    budget.remaining += allowance - data.length;
-    return data;
-  }
-  throw new Error(`unsupported compression method ${method}`);
 }
 
 /**

@@ -1,4 +1,5 @@
 import { fitPathName } from "./packPath.js";
+import { avoidWindowsDeviceName } from "./own.js";
 
 /** Per-namespace name allocator state threaded through the conversion context. */
 export interface GeneratedNames {
@@ -43,7 +44,7 @@ export function uniqueGeneratedName(
   }
   const existing = names.bySeed.get(seed);
   if (existing !== undefined) return existing;
-  const base = identifier(baseSeed) || identifier(namespace) || "item";
+  const base = avoidWindowsDeviceName(identifier(baseSeed) || identifier(namespace) || "item");
   let candidate = fitPathName(base, reserved);
   if (names.used.has(candidate)) {
     let i = names.next.get(base) ?? 2;

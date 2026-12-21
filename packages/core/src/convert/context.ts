@@ -5,6 +5,7 @@ import type { Timings } from "../report/timings.js";
 import type { RgbaImage } from "../image/png.js";
 import type { TextureCache } from "../image/textureCache.js";
 import type { FurnitureTransform } from "../java/configShared.js";
+import type { Limits } from "../policy.js";
 
 export interface ConvertOptions {
   /** Bedrock pack name shown in-game; defaults to Java pack description or zip name. */
@@ -112,6 +113,8 @@ export interface ConvertOptions {
    * reads SOURCE_DATE_EPOCH — and the same input converts to the same bytes.
    */
   buildTime?: number;
+  /** Optional resource-policy overrides (see DEFAULT_LIMITS). */
+  limits?: Partial<Limits>;
 }
 
 /** A batch RGBA→PNG encoder; implemented in the web app as a worker pool. */
@@ -165,6 +168,8 @@ export interface ConversionContext {
   java: JavaPack;
   /** Bedrock resource pack under construction. */
   bedrock: VirtualFs;
+  /** Resolved resource-policy caps for this conversion (architecture R1). */
+  limits: Limits;
   options: ConvertOptions;
   report: ConversionReport;
   timings: Timings;

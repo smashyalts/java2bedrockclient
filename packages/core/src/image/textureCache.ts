@@ -1,4 +1,5 @@
 import type { RgbaImage } from "./png.js";
+import { DEFAULT_LIMITS } from "../policy.js";
 
 /**
  * Minimal cache interface used by `decodeCached`. Two implementations: the
@@ -11,7 +12,7 @@ export interface ImageCache {
 }
 
 /** Default cache budget: 64 Mpx of decoded RGBA (256 MB). */
-export const DEFAULT_TEXTURE_CACHE_PIXELS = 64 * 1024 * 1024;
+export const DEFAULT_TEXTURE_CACHE_PIXELS = DEFAULT_LIMITS.textureCachePixels;
 
 /**
  * LRU cache bounded by total decoded pixels. The old pipeline-wide Map held

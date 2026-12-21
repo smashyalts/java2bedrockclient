@@ -59,7 +59,10 @@ const CONCURRENCY = intEnv("CONVERT_CONCURRENCY", 1);
 /** Jobs allowed to wait behind the running ones before 503. */
 const QUEUE_MAX = intEnv("CONVERT_QUEUE_MAX", 8);
 /** Wall-clock limit per conversion (default 3 min); the worker is killed after. */
-const TIMEOUT_MS = intEnv("CONVERT_TIMEOUT_MS", 180_000);
+// setTimeout overflows above 2^31-1 ms and fires almost immediately; cap it.
+const TIMEOUT_MS = Math.min(intEnv("CONVERT_TIMEOUT_MS", 180_000), 2_147_483_647);
+/** Maximum animation frames a request may request (matches core hard cap). */
+const MAX_ANIMATION_FRAMES = 2000;
 /** V8 old-generation heap cap for each conversion worker (default 1536 MB). */
 const WORKER_MEMORY_MB = intEnv("CONVERT_MEMORY_MB", 1536);
 /**
@@ -127,6 +130,22 @@ interface WorkerResponse {
 
 class QueueFullError extends Error {}
 class ConversionTimeoutError extends Error {}
+
+/** Bytes currently buffered by in-flight request bodies (before pool admission). */
+let uploadReservedBytes = 0;
+
+/** Reserve upload-buffer bytes against the global in-flight budget. */
+function reserveUploadBytes(n: number): void {
+  if (n <= 0) return;
+  if (uploadReservedBytes + n > MAX_INFLIGHT_BYTES) {
+    throw new QueueFullError("server is buffering too many uploads — try again later");
+  }
+  uploadReservedBytes += n;
+}
+
+function releaseUploadBytes(n: number): void {
+  uploadReservedBytes = Math.max(0, uploadReservedBytes - n);
+}
 
 /** A conversion submitted to the pool. */
 interface Job {
@@ -236,9 +255,14 @@ class ConvertPool {
       stdio: ["ignore", "inherit", "inherit", "ipc"],
     });
     child.on("message", (msg: WorkerResponse) => this.onMessage(slot, msg));
-    child.on("error", (err: Error) => this.onFailure(slot, err));
+    child.on("error", (err: Error) => {
+      // A spawn error may never emit "exit": settle and detach the dead child
+      // so the slot is not busy forever (R3 apps #3).
+      if (slot.child === child) this.onFailure(slot, err);
+    });
     child.on("exit", (code, signal) => {
-      if (slot.child === child) slot.child = null;
+      if (slot.child !== child) return; // stale exit from a replaced child
+      slot.child = null;
       // Exit without a result = crash (most likely the heap cap was hit) or a
       // killed timeout — both settle the current job with a clear message.
       this.onFailure(
@@ -255,20 +279,21 @@ class ConvertPool {
   private dispatch(slot: ChildSlot, job: Job): void {
     slot.busy = true;
     slot.job = job;
+    const child = slot.child!;
     slot.timer = setTimeout(() => {
       const timedOut = slot.job;
       slot.job = null;
       slot.timer = null;
       // Kill the child; its exit event clears the slot for the next queued job.
-      slot.child?.kill("SIGKILL");
+      child.kill("SIGKILL");
       if (timedOut !== null) {
         timedOut.reject(new ConversionTimeoutError(`conversion exceeded ${TIMEOUT_MS} ms and was terminated`));
       }
     }, TIMEOUT_MS);
-    slot.child!.send({ packBytes: job.packBytes, configZips: job.configZips, options: job.options }, (err) => {
-      if (err !== null && err !== undefined) {
+    child.send({ packBytes: job.packBytes, configZips: job.configZips, options: job.options }, (err) => {
+      // Stale callback: the slot may already have moved on to another job.
+      if (err !== null && err !== undefined && slot.job === job) {
         this.onFailure(slot, err instanceof Error ? err : new Error(String(err)));
-        slot.child?.kill("SIGKILL");
       }
     });
   }
@@ -286,14 +311,18 @@ class ConvertPool {
   }
 
   private onFailure(slot: ChildSlot, err: Error, kill = true): void {
-    if (kill) slot.child?.kill("SIGKILL");
+    const child = slot.child;
+    if (kill && child !== null) {
+      slot.child = null;
+      child.kill("SIGKILL");
+    }
     const job = slot.job;
     slot.job = null;
     if (slot.timer !== null) clearTimeout(slot.timer);
     slot.timer = null;
-    if (slot.child === null) slot.busy = false;
+    slot.busy = false;
     if (job !== null) job.reject(err);
-    if (slot.child === null) this.pump();
+    this.pump();
   }
 }
 
@@ -307,24 +336,56 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   let packBytes: Uint8Array | undefined;
   let configZips: Uint8Array[] = [];
 
+  // Reserve upload buffer bytes BEFORE reading: without this N concurrent slow
+  // uploads could each buffer the full limit in the parent before the pool's
+  // byte budget ever sees them (R3 apps #1).
+  const declaredRaw = Number(req.headers["content-length"] ?? "NaN");
+  const declared = Number.isFinite(declaredRaw) && declaredRaw > 0 ? Math.floor(declaredRaw) : 0;
+  let uploadCharged = 0;
+  let uploadReleased = false;
+  const releaseUpload = (): void => {
+    if (uploadReleased) return;
+    uploadReleased = true;
+    releaseUploadBytes(uploadCharged);
+  };
+  const billSeen = (seen: number): void => {
+    const extra = seen - uploadCharged;
+    if (extra > 0) {
+      reserveUploadBytes(extra);
+      uploadCharged += extra;
+    }
+  };
+
   try {
+    reserveUploadBytes(declared);
+    uploadCharged = declared;
     if (mediaType === "multipart/form-data") {
-      ({ packBytes, configZips } = await readMultipart(req));
+      if (declared > MAX_UPLOAD) throw new UploadTooLargeError("upload too large");
+      ({ packBytes, configZips } = await readMultipart(req, billSeen));
     } else if (RAW_ZIP_TYPES.has(mediaType)) {
       // Reject a declared oversize body before reading a byte of it.
-      const declared = Number(req.headers["content-length"] ?? "NaN");
-      if (Number.isFinite(declared) && declared > MAX_UPLOAD) {
+      if (declared > MAX_UPLOAD) {
         throw new UploadTooLargeError("upload too large");
       }
-      packBytes = await readBody(req);
+      packBytes = await readBody(req, billSeen);
     } else {
+      releaseUpload();
       res.writeHead(415, { "content-type": "text/plain" });
       res.end("unsupported media type: POST /convert accepts application/zip or multipart/form-data");
       return;
     }
+    // Bytes are now owned by the request and will be handed to the pool (which
+    // has its own in-flight byte budget), so stop counting them as upload buffer.
+    releaseUpload();
   } catch (err) {
+    releaseUpload();
     const message = err instanceof Error ? err.message : String(err);
     const tooLarge = err instanceof UploadTooLargeError || message === "upload too large";
+    if (err instanceof QueueFullError) {
+      res.writeHead(503, { "content-type": "text/plain", "retry-after": "10" });
+      res.end(message);
+      return;
+    }
     res.writeHead(tooLarge ? 413 : 400, {
       "content-type": "text/plain",
       ...(tooLarge ? { connection: "close" } : {}),
@@ -352,9 +413,9 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   const maxFrames = url.searchParams.get("maxAnimationFrames");
   if (maxFrames) {
     const n = Number(maxFrames);
-    if (!Number.isFinite(n) || n < 0) {
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > MAX_ANIMATION_FRAMES) {
       res.writeHead(400, { "content-type": "text/plain" });
-      res.end("maxAnimationFrames must be a non-negative number");
+      res.end(`maxAnimationFrames must be an integer between 0 and ${MAX_ANIMATION_FRAMES}`);
       return;
     }
     options.maxAnimationFrames = n;
@@ -426,20 +487,33 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   res.end(out);
 }
 
-function readBody(req: http.IncomingMessage): Promise<Uint8Array> {
+function readBody(
+  req: http.IncomingMessage,
+  onBytes?: (totalBytes: number) => void,
+): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let done = false;
+    const fail = (err: Error): void => {
+      if (done) return;
+      done = true;
+      req.pause();
+      reject(err);
+    };
     req.on("data", (chunk: Buffer) => {
       if (done) return;
       total += chunk.length;
       if (total > MAX_UPLOAD) {
-        done = true;
         // Do NOT destroy the socket here: the caller writes a 413 and closes
         // after the response flushes (R2-12). Pause so no more body is read.
-        req.pause();
-        reject(new UploadTooLargeError("upload too large"));
+        fail(new UploadTooLargeError("upload too large"));
+        return;
+      }
+      try {
+        onBytes?.(total);
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)));
         return;
       }
       chunks.push(chunk);
@@ -448,18 +522,32 @@ function readBody(req: http.IncomingMessage): Promise<Uint8Array> {
       if (!done) resolve(new Uint8Array(Buffer.concat(chunks)));
     });
     req.on("error", (err) => {
-      if (!done) reject(err);
+      if (!done) {
+        done = true;
+        reject(err);
+      }
     });
     req.on("aborted", () => {
-      if (!done) reject(new Error("request aborted"));
+      if (!done) {
+        done = true;
+        reject(new Error("request aborted"));
+      }
     });
   });
 }
 
 function readMultipart(
   req: http.IncomingMessage,
+  onBytes?: (totalBytes: number) => void,
 ): Promise<{ packBytes?: Uint8Array; configZips: Uint8Array[] }> {
   return new Promise((resolve, reject) => {
+    // Reject a declared oversized multipart body before constructing Busboy.
+    const declared = Number(req.headers["content-length"] ?? "NaN");
+    if (Number.isFinite(declared) && declared > MAX_UPLOAD) {
+      req.pause();
+      reject(new UploadTooLargeError("upload too large"));
+      return;
+    }
     const bb = Busboy({
       headers: req.headers,
       limits: {
@@ -478,12 +566,19 @@ function readMultipart(
     // fileSize is per file, so 17 parts could otherwise buffer 17 × MAX_UPLOAD
     // in the parent (R2-05).
     let totalBytes = 0;
-    const fail = (message: string): void => {
+    const fail = (message: string | Error): void => {
       if (settled) return;
       settled = true;
-      reject(new Error(message));
+      const err =
+        message instanceof Error
+          ? message
+          : message === "upload too large"
+            ? new UploadTooLargeError(message)
+            : new Error(message);
+      reject(err);
       req.unpipe(bb);
-      req.resume();
+      if (err instanceof UploadTooLargeError) req.pause();
+      else req.resume();
     };
     bb.on("file", (field, stream) => {
       const chunks: Buffer[] = [];
@@ -501,12 +596,25 @@ function readMultipart(
           fail("upload too large");
           return;
         }
+        try {
+          onBytes?.(totalBytes);
+        } catch (err) {
+          fail(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
         chunks.push(c);
       });
       stream.on("end", () => {
         if (settled) return;
         const bytes = new Uint8Array(Buffer.concat(chunks));
-        if (field === "pack") out.packBytes = bytes;
+        if (field === "pack") {
+          // One pack per request; a second silently overwrote the first.
+          if (out.packBytes !== undefined) {
+            fail('duplicate multipart "pack" part');
+            return;
+          }
+          out.packBytes = bytes;
+        }
         // Repeatable: -F config=@nexo.zip -F config=@hmcc.zip
         else if (field === "config") {
           if (out.configZips.length >= MAX_CONFIG_ZIPS) {

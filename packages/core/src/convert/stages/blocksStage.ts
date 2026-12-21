@@ -8,7 +8,7 @@ import { resolveModel, resolveTextureRef, type ResolvedModel } from "../../resol
 import { buildGeometry } from "../../bedrock/geometry.js";
 import { alphaBleed, decodeCached, decodeCachedForEdit, encodePng, firstFrame, type RgbaImage } from "../../image/png.js";
 import { buildAtlas } from "../../image/atlas.js";
-import { safeName } from "./itemsStage.js";
+import { safeName, terrainTextureKey } from "../../naming/packNaming.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
 import { uniqueGeneratedName } from "../../util/generatedName.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
@@ -62,6 +62,8 @@ interface BlockstateVariant {
   /** Clockwise rotations in degrees (multiples of 90). */
   x?: number;
   y?: number;
+  uvlock?: boolean;
+  weight?: number;
 }
 
 interface BlockstateFile {
@@ -133,6 +135,47 @@ export const blocksStage: PipelineStage = {
         ctx.report.error("blocks", path, err instanceof Error ? err.message : String(err));
       }
     }
+
+    // Non-mechanic blockstates are not convertible hosts, but when their
+    // variants point at a model that ships in the pack they are custom blocks
+    // the user expects to see. Report one skipped entry per host instead of
+    // silently ignoring them (R3 LG-03).
+    for (const path of ctx.java.list({ prefix: "assets/", suffix: ".json" })) {
+      const m = path.match(/^assets\/([^/]+)\/blockstates\/(.+)\.json$/);
+      if (m === null) continue;
+      const block = m[2]!;
+      if (MECHANIC_BLOCKS[block] !== undefined) continue;
+      const statePath = path;
+      const state = ctx.java.readJson<BlockstateFile>(statePath);
+      if (state === undefined) continue;
+      const refs: string[] = [];
+      const collectVariant = (v: unknown): void => {
+        if (Array.isArray(v)) for (const x of v) collectVariant(x);
+        else if (v !== null && typeof v === "object") {
+          const model = (v as { model?: unknown }).model;
+          if (typeof model === "string") refs.push(model);
+        }
+      };
+      if (state.variants !== undefined && state.variants !== null && typeof state.variants === "object") {
+        for (const v of Object.values(state.variants)) collectVariant(v);
+      }
+      if (Array.isArray(state.multipart)) {
+        for (const part of state.multipart) {
+          if (part !== null && typeof part === "object") collectVariant((part as { variant?: unknown }).variant);
+        }
+      }
+      const custom = refs.some((model) => {
+        const loc = parseResourceLocation(model);
+        return ctx.java.has(`assets/${loc.namespace}/models/${loc.path}.json`);
+      });
+      if (custom) {
+        ctx.report.skipped(
+          "blocks",
+          path,
+          `blockstate targets non-mechanic host "${block}" — Geyser custom-block mapping only supports ${Object.keys(MECHANIC_BLOCKS).join(", ")}`,
+        );
+      }
+    }
   },
 };
 
@@ -149,12 +192,16 @@ function convertBlockstates(
   const overrides: Record<string, Partial<GeyserBlockDefinition>> = {};
   let base: GeyserBlockDefinition | undefined;
   let converted = 0;
+  let variantArrays = 0;
+  let uvlockCount = 0;
   /** model id -> its built definition (undefined = tried and unusable). */
   const builtByModel = new Map<string, BuiltBlockDefinition | undefined>();
 
   for (const [stateKey, variantRaw] of Object.entries(variants)) {
+    if (Array.isArray(variantRaw) && variantRaw.length > 1) variantArrays++;
     const variant = Array.isArray(variantRaw) ? variantRaw[0] : variantRaw;
     if (variant?.model === undefined) continue;
+    if (variant.uvlock === true) uvlockCount++;
 
     // Only variants whose model actually ships in the pack are custom.
     const loc = parseResourceLocation(variant.model);
@@ -178,6 +225,7 @@ function convertBlockstates(
     // Copy per state: `transformation` below is written onto the definition, and
     // states sharing a model must not inherit each other's rotation.
     const def: BuiltBlockDefinition = { ...built };
+    delete (def as Record<string, unknown>)["name"];
     // Blockstate x/y rotations (directional blocks/furniture). Java rotates
     // clockwise; Bedrock transformations rotate counter-clockwise.
     const rx = normalizeAngle(-(variant.x ?? 0));
@@ -214,6 +262,16 @@ function convertBlockstates(
     state_overrides: overrides,
   };
   ctx.report.converted("blocks", path, [`${converted} custom block state(s) mapped`]);
+  if (variantArrays > 0) {
+    ctx.report.approximated(
+      "blocks",
+      path,
+      `${variantArrays} state(s) define a weighted/random variant array — Bedrock shows only the first variant (R3 LG-07)`,
+    );
+  }
+  if (uvlockCount > 0) {
+    ctx.report.approximated("blocks", path, `uvlock rotation requested on ${uvlockCount} variant(s) — Bedrock block transformation has no UV lock (R3 LG-07)`);
+  }
 }
 
 /** True when a Java multipart `when` condition matches a full block state. */
@@ -339,6 +397,7 @@ function convertMultipart(
   let base: GeyserBlockDefinition | undefined;
   let converted = 0;
   let ambiguous = 0;
+  let fallbackParts = 0;
   const builtByModel = new Map<string, BuiltBlockDefinition | undefined>();
 
   // Cartesian product of every property's values, in the properties order.
@@ -353,6 +412,7 @@ function convertMultipart(
     stateKeys.push(...next);
   }
 
+  let uncovered = 0;
   for (const stateKey of stateKeys) {
     const state: Record<string, string> = {};
     for (const pair of stateKey.split(",")) {
@@ -360,11 +420,24 @@ function convertMultipart(
       state[pair.slice(0, eq)] = pair.slice(eq + 1);
     }
     const matching = parts.filter((part) => whenMatches(part.when, state) && part.variant !== undefined);
-    if (matching.length === 0) continue;
+    if (matching.length === 0) {
+      uncovered++;
+      continue;
+    }
     if (matching.length > 1) ambiguous++;
-    const variant = matching[0]!.variant!;
+    // Prefer a matching part whose model actually ships in the pack; the old
+    // code stopped at the first match even when it was a vanilla model and a
+    // later custom part existed (R3 LG-08).
+    const chosenIndex = matching.findIndex((part) => {
+      const m = part.variant!.model;
+      if (typeof m !== "string") return false;
+      const l = parseResourceLocation(m);
+      return ctx.java.has(`assets/${l.namespace}/models/${l.path}.json`);
+    });
+    if (chosenIndex === -1) continue;
+    if (chosenIndex > 0) fallbackParts++;
+    const variant = matching[chosenIndex]!.variant!;
     const loc = parseResourceLocation(variant.model);
-    if (!ctx.java.has(`assets/${loc.namespace}/models/${loc.path}.json`)) continue;
     const resolved = resolveModel(ctx.java, variant.model, ctx.resolvedModels);
     if (resolved === undefined) continue;
     if (!builtByModel.has(variant.model)) {
@@ -373,6 +446,7 @@ function convertMultipart(
     const built = builtByModel.get(variant.model);
     if (built === undefined) continue;
     const def: BuiltBlockDefinition = { ...built };
+    delete (def as Record<string, unknown>)["name"];
     const rx = normalizeAngle(-(variant.x ?? 0));
     const ry = normalizeAngle(-(variant.y ?? 0));
     if (rx !== 0 || ry !== 0) {
@@ -402,6 +476,12 @@ function convertMultipart(
       path,
       `${ambiguous} state(s) match more than one multipart part — Bedrock shows only the first matching part's model`,
     );
+  }
+  if (fallbackParts > 0 || uncovered > 0) {
+    const bits: string[] = [];
+    if (fallbackParts > 0) bits.push(`${fallbackParts} state(s) used a later matching part because the first was not a pack model`);
+    if (uncovered > 0) bits.push(`${uncovered} state(s) matched no multipart part (Java renders the base block there)`);
+    ctx.report.approximated("blocks", path, `${bits.join("; ")} (R3 LG-08)`);
   }
 }
 
@@ -474,18 +554,35 @@ function buildBlockDefinition(
   const name = uniqueGeneratedName(ctx.generatedNames, "block", `model:${modelId}`, BLOCK_TEXTURE_PATH_RESERVED, modelId);
   const elements = resolved.elements ?? [];
   if (elements.length === 0) return undefined;
+  if (
+    elements.some((el) =>
+      Object.values(el.faces ?? {}).some((f) => typeof f.tintindex === "number" && f.tintindex >= 0),
+    )
+  ) {
+    ctx.report.approximated(
+      "blocks",
+      modelId,
+      "model faces use tintindex — Bedrock block geometry cannot apply Java biome/team tints (R3 LG-10)",
+    );
+  }
 
   // Full 16³ cube → use the builtin full-block geometry with per-face materials.
+  const el0 = elements[0]!;
+  const rotated =
+    el0.rotation !== undefined &&
+    Number.isFinite(el0.rotation.angle) &&
+    Math.abs(el0.rotation.angle % 360) > 0.001;
   const fullCube =
     elements.length === 1 &&
-    elements[0]!.from.every((v) => v === 0) &&
-    elements[0]!.to.every((v) => v === 16);
+    !rotated &&
+    el0.from.every((v) => v === 0) &&
+    el0.to.every((v) => v === 16);
 
   if (fullCube) {
     const materials: Record<string, GeyserMaterialInstance> = {};
     const faceTextures = new Map<JavaFaceName, string>();
     for (const face of FULL_CUBE_FACES) {
-      const ref = elements[0]!.faces?.[face]?.texture;
+      const ref = el0.faces?.[face]?.texture;
       if (ref === undefined) continue;
       const id = resolveTextureRef(resolved.textures, ref);
       if (id !== undefined) faceTextures.set(face, id);
@@ -494,19 +591,23 @@ function buildBlockDefinition(
 
     const uniqueTextures = new Set(faceTextures.values());
     if (uniqueTextures.size === 1) {
-      const key = registerTerrainTexture(ctx, [...uniqueTextures][0]!);
+      const id = [...uniqueTextures][0]!;
+      const key = registerTerrainTexture(ctx, id);
       if (key === undefined) return undefined;
-      materials["*"] = { texture: key, render_method: "alpha_test" };
+      materials["*"] = { texture: key, render_method: renderMethodForTexture(ctx, id) };
     } else {
       for (const [face, id] of faceTextures) {
         const key = registerTerrainTexture(ctx, id);
         if (key === undefined) continue;
-        materials[face] = { texture: key, render_method: "alpha_test" };
+        materials[face] = { texture: key, render_method: renderMethodForTexture(ctx, id) };
       }
       // Bedrock needs a wildcard fallback.
       const firstKey = Object.values(materials)[0];
       if (firstKey !== undefined) materials["*"] = firstKey;
     }
+    // All face textures failed to decode: emitting `{}` produced an invisible
+    // block instead of a clean skip (R3 stages F3-05).
+    if (Object.keys(materials).length === 0) return undefined;
     return {
       name,
       geometry: { identifier: "minecraft:geometry.full_block" },
@@ -530,7 +631,14 @@ function buildBlockDefinition(
     const image = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
     if (image === undefined) continue;
     let img = image;
-    if (img.height > img.width && ctx.java.has(texPath + ".mcmeta")) img = firstFrame(img);
+    if (img.height > img.width && ctx.java.has(texPath + ".mcmeta")) {
+      img = firstFrame(img);
+      ctx.report.approximated(
+        "blocks",
+        modelId,
+        `animated block texture ${id} cropped to its first frame (3D block models use a stitched static atlas)`,
+      );
+    }
     images.set(id, img);
   }
   if (images.size === 0) return undefined;
@@ -563,18 +671,35 @@ function buildBlockDefinition(
   return {
     name,
     geometry: { identifier: geometryId },
-    material_instances: { "*": { texture: textureKey, render_method: "alpha_test" } },
+    material_instances: {
+      "*": {
+        texture: textureKey,
+        render_method: images.size > 0 ? renderMethodForImage([...images.values()][0]!) : "alpha_test",
+      },
+    },
   };
 }
 
-/**
- * The terrain_texture.json key this stage gives a java block texture. Exported
- * so the flipbook stage can point `atlas_tile` at the key that actually exists
- * — Bedrock resolves atlas_tile against terrain_texture.json, so a key invented
- * from the filename never matches and the block simply never animates.
- */
-export function terrainTextureKey(textureId: string): string {
-  return `gcb_${fitPathName(safeName(textureId), BLOCK_TEXTURE_PATH_RESERVED)}`;
+/** Pick a Bedrock render method from the texture's alpha channel (R3 LG-22). */
+function renderMethodForImage(image: RgbaImage): "opaque" | "alpha_test" | "blend" {
+  let hasCutout = false;
+  let hasPartial = false;
+  const d = image.data;
+  for (let i = 3; i < d.length; i += 4) {
+    const a = d[i]!;
+    if (a === 0) hasCutout = true;
+    else if (a !== 255) hasPartial = true;
+    if (hasCutout && hasPartial) break;
+  }
+  if (hasPartial) return "blend";
+  if (hasCutout) return "alpha_test";
+  return "opaque";
+}
+
+function renderMethodForTexture(ctx: ConversionContext, textureId: string): "opaque" | "alpha_test" | "blend" {
+  const texPath = ctx.java.assetPath("textures", textureId, ".png");
+  const image = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
+  return image === undefined ? "alpha_test" : renderMethodForImage(image);
 }
 
 /** Copy a java texture into the pack and register it in terrain_texture.json. */
@@ -590,7 +715,6 @@ function registerTerrainTexture(ctx: ConversionContext, textureId: string): stri
     textureId,
   );
   const key = `gcb_${textureName}`;
-  ctx.blockTextureKeys.set(textureId, key);
   if (ctx.terrainTextures.has(key)) return key;
   const texPath = ctx.java.assetPath("textures", textureId, ".png");
   // For edit: alphaBleed below writes into the image, and the cached instance is
@@ -598,13 +722,16 @@ function registerTerrainTexture(ctx: ConversionContext, textureId: string): stri
   const image = decodeCachedForEdit(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
   if (image === undefined) return undefined;
   let img = image;
-  if (img.height > img.width && ctx.java.has(texPath + ".mcmeta")) {
-    img = firstFrame(img);
-  }
+  // Keep the full vertical strip: Bedrock flipbooks animate terrain_atlas
+  // tiles, so cropping here silently turned every animated block texture into
+  // a still while flipbooksStage reported success (R3 LG-01).
   alphaBleed(img);
   const out = `textures/geyser_custom/blocks/${textureName}`;
   ctx.bedrock.write(out + ".png", encodePng(img));
   ctx.terrainTextures.set(key, { textures: out });
+  // Record the key only after the texture actually exists, so flipbooksStage
+  // never looks up a key for a failed decode (R3 residual).
+  ctx.blockTextureKeys.set(textureId, key);
   return key;
 }
 

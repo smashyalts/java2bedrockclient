@@ -60,8 +60,10 @@ export interface GeometryBuild {
 }
 
 export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: string[]): GeometryBuild {
-  const resW = model.resolution?.width && model.resolution.width > 0 ? model.resolution.width : 16;
-  const resH = model.resolution?.height && model.resolution.height > 0 ? model.resolution.height : 16;
+  const positiveFloor = (v: unknown, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : fallback;
+  const resW = positiveFloor(model.resolution?.width, 16);
+  const resH = positiveFloor(model.resolution?.height, 16);
 
   // Conversion-fidelity notes: the blueprint is full of things a Bedrock cube
   // geometry cannot express, and dropping them silently made the report claim
@@ -92,6 +94,18 @@ export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: st
   let minY = 0;
   let maxY = 0;
   let maxHoriz = 4;
+  /** Expand visible bounds from a cube (used by grouped AND loose root cubes). */
+  const expandBounds = (cube: BedrockCube): void => {
+    minY = Math.min(minY, cube.origin[1]);
+    maxY = Math.max(maxY, cube.origin[1] + cube.size[1]);
+    maxHoriz = Math.max(
+      maxHoriz,
+      Math.abs(cube.origin[0]),
+      Math.abs(cube.origin[0] + cube.size[0]),
+      Math.abs(cube.origin[2]),
+      Math.abs(cube.origin[2] + cube.size[2]),
+    );
+  };
 
   const walk = (node: BbGroup, parentName: string | undefined): void => {
     const boneName = uniqueBone(node.name, node.uuid, uniqueBoneName);
@@ -114,15 +128,7 @@ export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: st
           const cube = elementToCube(el, resW, resH);
           if (cube !== undefined) {
             cubes.push(cube);
-            minY = Math.min(minY, cube.origin[1]);
-            maxY = Math.max(maxY, cube.origin[1] + cube.size[1]);
-            maxHoriz = Math.max(
-              maxHoriz,
-              Math.abs(cube.origin[0]),
-              Math.abs(cube.origin[0] + cube.size[0]),
-              Math.abs(cube.origin[2]),
-              Math.abs(cube.origin[2] + cube.size[2]),
-            );
+            expandBounds(cube);
           }
         }
       } else {
@@ -134,24 +140,37 @@ export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: st
     bones.push(bone);
   };
 
+  // Loose root cubes share one root bone allocated through uniqueBoneName, so
+  // a later group named "root" cannot duplicate the name; the reference is
+  // cached instead of scanning `bones` per cube (O(groups × loose) → O(1)),
+  // and the cubes update visible bounds and texture bindings like grouped cubes
+  // (R3-F08 / LG-12).
+  let rootBone: BedrockBone | undefined;
+  let rootTextures: Set<number> | undefined;
   for (const node of model.outliner ?? []) {
     if (typeof node === "string") {
-      // A loose element at the root with no bone — wrap it in a root bone.
       const el = elementsById.get(node);
       if (el !== undefined && isCube(el)) {
         const cube = elementToCube(el, resW, resH);
         if (cube !== undefined) {
-          let root = bones.find((b) => b.name === "root");
-          if (root === undefined) {
-            root = { name: "root", pivot: [0, 0, 0], cubes: [] };
-            bones.push(root);
+          if (rootBone === undefined) {
+            rootBone = { name: uniqueBoneName("root"), pivot: [0, 0, 0], cubes: [] };
+            bones.push(rootBone);
           }
-          (root.cubes ??= []).push(cube);
+          (rootBone.cubes ??= []).push(cube);
+          expandBounds(cube);
+          rootTextures ??= new Set<number>();
+          for (const f of Object.values(el.faces ?? {})) {
+            if (typeof f?.texture === "number") rootTextures.add(f.texture);
+          }
         }
       }
     } else {
       walk(node, undefined);
     }
+  }
+  if (rootBone !== undefined && rootTextures !== undefined && rootTextures.size > 0) {
+    boneTextures.set(rootBone.name, rootTextures);
   }
 
   const geometry: BedrockGeometry = {
@@ -215,10 +234,12 @@ function elementToCube(el: BbElement, resW: number, resH: number): BedrockCube |
 
 /** Sanitize a bone name and guarantee uniqueness within the geometry (O(N)). */
 function uniqueBone(name: string | undefined, uuid: string, unique: (base: string) => string): string {
+  const rawUuid = typeof uuid === "string" ? uuid : "";
   const base =
-    (name ?? "bone")
+    (typeof name === "string" ? name : "bone")
       .toLowerCase()
       .replace(/[^a-z0-9_]+/g, "_")
-      .replace(/^_+|_+$/g, "") || `bone_${uuid.slice(0, 8)}`;
+      .replace(/^_+|_+$/g, "") ||
+    `bone_${rawUuid.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 8) || "x"}`;
   return unique(base);
 }
