@@ -71,27 +71,50 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
           const id = next++;
           let settled = false;
 
-          const onMessage = (e: MessageEvent<Reply>): void => {
-            if (e.data.id !== id || settled) return;
-            settled = true;
+          const cleanup = (): void => {
             clearTimeout(timer);
             timers.delete(timer);
             worker.removeEventListener("message", onMessage);
+            worker.removeEventListener("error", onError);
+            worker.removeEventListener("messageerror", onMessageError);
+          };
+          const replaceAndContinue = (): void => {
+            worker.terminate();
+            if (disposed) return;
+            const replacement = spawn();
+            workers[slot] = replacement;
+            pump(replacement, slot);
+          };
+
+          const onMessage = (e: MessageEvent<Reply>): void => {
+            if (e.data.id !== id || settled) return;
+            settled = true;
+            cleanup();
             finish(id, e.data.result);
             pump(worker, slot);
           };
           worker.addEventListener("message", onMessage);
 
+          // error/messageerror used to be unhandled, so a wasm load failure
+          // charged 12 s + a fresh spawn for every PNG (R3 apps #7).
+          const onError = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            finish(id, undefined); // keep the original PNG
+            replaceAndContinue();
+          };
+          worker.addEventListener("error", onError);
+          const onMessageError = onError;
+          worker.addEventListener("messageerror", onMessageError);
+
           const timer = setTimeout(() => {
             timers.delete(timer);
             if (settled || disposed) return;
             settled = true;
-            worker.removeEventListener("message", onMessage);
-            worker.terminate();
+            cleanup();
             finish(id, undefined); // keep the original PNG
-            const replacement = spawn();
-            workers[slot] = replacement;
-            pump(replacement, slot);
+            replaceAndContinue();
           }, JOB_TIMEOUT_MS);
           timers.add(timer);
 

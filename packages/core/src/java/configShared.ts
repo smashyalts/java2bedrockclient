@@ -102,14 +102,28 @@ export function stripNamespace(id: string): string {
  * vanilla scale on Bedrock.
  */
 export function parseScaleMagnitude(scale: unknown): number {
-  let parts: number[] = [];
-  if (typeof scale === "number") parts = [scale];
-  else if (typeof scale === "string") parts = scale.split(",").map((s) => Number.parseFloat(s.trim()));
-  else if (Array.isArray(scale)) {
-    parts = scale.map((s) => (typeof s === "number" ? s : Number.parseFloat(String(s))));
+  let max = 0;
+  const consider = (n: number): void => {
+    if (Number.isFinite(n)) {
+      const abs = Math.abs(n);
+      if (abs > max) max = abs;
+    }
+  };
+  // Scan with a hard cap and no spread: a YAML scale string/array with 200k
+  // parts made `Math.max(...finite)` throw RangeError and aborted the whole
+  // config parse (R2-24).
+  const MAX_PARTS = 64;
+  if (typeof scale === "number") consider(scale);
+  else if (typeof scale === "string") {
+    const parts = scale.split(",", MAX_PARTS + 1);
+    for (let i = 0; i < parts.length && i < MAX_PARTS; i++) consider(Number.parseFloat(parts[i]!.trim()));
+  } else if (Array.isArray(scale)) {
+    for (let i = 0; i < scale.length && i < MAX_PARTS; i++) {
+      const s = scale[i];
+      consider(typeof s === "number" ? s : Number.parseFloat(String(s)));
+    }
   }
-  const finite = parts.filter((n) => Number.isFinite(n)).map((n) => Math.abs(n));
-  return finite.length > 0 ? Math.max(...finite) : 1;
+  return max > 0 ? max : 1;
 }
 
 /**

@@ -1,5 +1,7 @@
 import { VirtualFs } from "../io/vfs.js";
 import { readZipDetailed } from "../io/zip.js";
+import { MAX_TOTAL_UNCOMPRESSED, type ByteBudget } from "../io/zipReader.js";
+import { safeReportText } from "../io/pathSafe.js";
 import { parseLenientJson, parseStrictJson } from "./json.js";
 import { asRecord } from "./configShared.js";
 import { findPackRoot } from "./javaPack.js";
@@ -73,7 +75,7 @@ export interface OverlayResult {
   /** The Java pack format overlays were resolved for. */
   target: number | undefined;
   /** Overlays applied, in the order applied, with the asset files each supplied. */
-  applied: { directory: string; files: number }[];
+  applied: { directory: string; files: number; notes?: string[] }[];
   /** Overlays for other versions, left out. */
   skipped: string[];
 }
@@ -103,9 +105,19 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
   const meta = asRecord(parseLenientJson(vfs.readText(root + "pack.mcmeta") ?? ""));
   const entries = asRecord(meta?.["overlays"])?.["entries"];
   if (!Array.isArray(entries)) return none;
-
-  const overlays: { directory: string; min?: number; max?: number }[] = [];
-  for (const raw of entries) {
+  const overlayMap = new Map<string, { directory: string; min?: number; max?: number }>();
+  // Bound the declared overlay list: every entry used to scan the whole VFS
+  // path list, so a multi-MB pack.mcmeta of overlay entries was quadratic in
+  // pack size before any overlay was applied (R2-24). Duplicate directories
+  // are folded into ONE entry (range union): processing a duplicate after the
+  // first pass deleted its files reported a spurious 0-file "applied" and, if
+  // the first entry's range did not match, silently lost the overlay (R3-F12).
+  const MAX_OVERLAYS = 1024;
+  const lowerMin = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.min(a, b);
+  const higherMax = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.max(a, b);
+  for (const raw of entries.slice(0, MAX_OVERLAYS)) {
     const entry = asRecord(raw);
     const directory = entry?.["directory"];
     if (entry === undefined || typeof directory !== "string") continue;
@@ -113,26 +125,60 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
     // themselves) is not an overlay this can safely move.
     if (!/^[a-z0-9_.-]+$/.test(directory) || directory === "assets" || directory === "data") continue;
     const range = overlayRange(entry);
-    if (range !== undefined) overlays.push({ directory, ...range });
+    if (range === undefined) continue;
+    const prev = overlayMap.get(directory);
+    overlayMap.set(directory, {
+      directory,
+      min: lowerMin(prev?.min, range.min),
+      max: higherMax(prev?.max, range.max),
+    });
   }
+  const overlays = [...overlayMap.values()];
   if (overlays.length === 0) return none;
 
   const pack = asRecord(meta?.["pack"]) ?? {};
-  const candidates = [formatMajor(pack["pack_format"]), formatMajor(pack["min_format"]), ...overlays.map((o) => o.min)];
-  const known = candidates.filter((n): n is number => n !== undefined);
-  const target = known.length > 0 ? Math.max(...known) : undefined;
+  // Loop instead of Math.max(...known): 200k overlay entries overflowed the
+  // argument stack and failed the pack as unreadable (R2-24).
+  let target: number | undefined;
+  const consider = (declared: number | undefined): void => {
+    if (declared !== undefined && (target === undefined || declared > target)) target = declared;
+  };
+  consider(formatMajor(pack["pack_format"]));
+  consider(formatMajor(pack["min_format"]));
+  for (const o of overlays) consider(o.min);
 
   const result: OverlayResult = { target, applied: [], skipped: [] };
   const encoder = new TextEncoder();
+  const removedDirs = new Set<string>();
+  const removedPaths = new Set<string>();
+  const allPaths = vfs.list();
+  /** Paths under `prefix` from the snapshot, via binary search (list is sorted). */
+  const filesUnder = (prefix: string): string[] => {
+    let lo = 0;
+    let hi = allPaths.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (allPaths[mid]! < prefix) lo = mid + 1;
+      else hi = mid;
+    }
+    const out: string[] = [];
+    for (let i = lo; i < allPaths.length; i++) {
+      const p = allPaths[i]!;
+      if (!p.startsWith(prefix)) break;
+      if (!removedPaths.has(p)) out.push(p);
+    }
+    return out;
+  };
   for (const overlay of overlays) {
     const prefix = root + overlay.directory + "/";
-    const files = vfs.list({ prefix });
+    const files = filesUnder(prefix);
     const applies =
       target !== undefined &&
       (overlay.min === undefined || overlay.min <= target) &&
       (overlay.max === undefined || target <= overlay.max);
-    if (applies) {
+    if (applies && files.length > 0) {
       let count = 0;
+      const notes: string[] = [];
       for (const path of files) {
         const rel = path.slice(prefix.length);
         // pack.mcmeta and pack.png inside an overlay are ignored by the
@@ -141,20 +187,74 @@ export function applyOverlays(vfs: VirtualFs, root: string): OverlayResult {
         const bytes = vfs.read(path)!;
         const dest = root + rel;
         const base = isAdditive(rel) ? vfs.readText(dest) : undefined;
-        const baseDoc = base !== undefined ? parseStrictJson(base) : undefined;
-        const topDoc = baseDoc !== undefined ? parseStrictJson(vfs.readText(path) ?? "") : undefined;
+        let baseDoc = base !== undefined ? parseStrictJson(base) : undefined;
+        let topDoc = baseDoc !== undefined ? parseStrictJson(vfs.readText(path) ?? "") : undefined;
+        if (baseDoc !== undefined && !mergeSafe(baseDoc)) baseDoc = undefined;
+        if (topDoc !== undefined && !mergeSafe(topDoc)) topDoc = undefined;
         if (baseDoc !== undefined && topDoc !== undefined) {
-          vfs.write(dest, encoder.encode(JSON.stringify(mergeAdditive(rel, [topDoc, baseDoc], []))));
+          const shadowed: string[] = [];
+          try {
+            vfs.write(
+              dest,
+              encoder.encode(JSON.stringify(mergeAdditive(rel, [topDoc, baseDoc], shadowed))),
+            );
+          } catch {
+            // Pathological value rejected by JSON.stringify despite the depth
+            // check: keep the overlay copy rather than aborting the whole pack.
+            notes.push(`${rel}: additive merge failed — overlay copy replaces the base entry whole`);
+            vfs.write(dest, bytes);
+          }
+          if (shadowed.length > 0) {
+            const shown = shadowed.slice(0, 8).map(displayKey);
+            notes.push(
+              `${rel}: ${shadowed.length} key(s) from the base pack shadowed by the overlay (${shown.join(", ")}${shadowed.length > 8 ? ", …" : ""})`,
+            );
+          }
         } else {
+          // An additive file that does not parse on either side cannot be
+          // merged; the overlay copy replaces the base whole. Say so for a
+          // broken overlay too — that silently wiped a valid base (R2-23).
+          // A NEW file (no base) loses nothing, so it gets no note (R3-F12).
+          if (isAdditive(rel) && base !== undefined) {
+            if (baseDoc === undefined) {
+              notes.push(`${rel}: additive file could not be merged — overlay copy replaces the base entry whole`);
+            } else {
+              notes.push(`${rel}: overlay copy is not valid JSON — replaces the base entry whole`);
+            }
+          }
           vfs.write(dest, bytes);
         }
         count++;
       }
-      result.applied.push({ directory: overlay.directory, files: count });
+      result.applied.push({ directory: overlay.directory, files: count, ...(notes.length > 0 ? { notes } : {}) });
     } else {
       result.skipped.push(overlay.directory);
     }
-    for (const path of files) vfs.delete(path);
+    if (files.length > 0) removedDirs.add(overlay.directory);
+    for (const path of files) {
+      removedPaths.add(path);
+      vfs.delete(path);
+    }
+  }
+  // Every overlay folder that existed has now been folded in (or skipped) and
+  // deleted, so root `overlays.entries` would point at directories that no
+  // longer exist. Drop those entries so the merged pack does not tell the
+  // client to look for them; declarations whose folder was never present are
+  // left alone.
+  const metaPath = root + "pack.mcmeta";
+  const metaText = vfs.readText(metaPath);
+  const doc = asRecord(parseLenientJson(metaText ?? ""));
+  const overlaysSection = asRecord(doc?.["overlays"]);
+  if (removedDirs.size > 0 && doc !== undefined && overlaysSection !== undefined && Array.isArray(overlaysSection["entries"])) {
+    const surviving = (overlaysSection["entries"] as unknown[]).filter((entry) => {
+      const dir = asRecord(entry)?.["directory"];
+      return typeof dir === "string" && !removedDirs.has(dir);
+    });
+    if (surviving.length !== overlaysSection["entries"].length) {
+      if (surviving.length === 0) delete doc["overlays"];
+      else doc["overlays"] = { ...overlaysSection, entries: surviving };
+      vfs.writeText(metaPath, JSON.stringify(doc));
+    }
   }
   return result;
 }
@@ -220,9 +320,13 @@ export function mergeJavaPacks(inputs: MergeInput[]): MergeResult {
   };
 
   const opened: { name: string; vfs: VirtualFs; root: string }[] = [];
+  // One shared decompression budget across every input pack (R3-F10): each
+  // pack previously got its own 512 MB allowance while all VFSs stayed alive,
+  // so a handful of small deflate-bomb zips could exhaust the browser tab.
+  const mergeBudget: ByteBudget = { remaining: MAX_TOTAL_UNCOMPRESSED };
   for (const input of inputs) {
     try {
-      const read = readZipDetailed(input.bytes);
+      const read = readZipDetailed(input.bytes, mergeBudget);
       for (const entry of read.failed) {
         result.unreadable.push({ pack: input.name, name: entry.name, reason: entry.reason });
       }
@@ -271,7 +375,9 @@ export function mergeJavaPacks(inputs: MergeInput[]): MergeResult {
 
       if (isAdditive(rel)) {
         const list = additive.get(rel) ?? [];
-        list.push({ pack: pack.name, doc: parseStrictJson(pack.vfs.readText(path) ?? ""), bytes });
+        let doc = parseStrictJson(pack.vfs.readText(path) ?? "");
+        if (doc !== undefined && !mergeSafe(doc)) doc = undefined;
+        list.push({ pack: pack.name, doc, bytes });
         additive.set(rel, list);
         continue;
       }
@@ -318,9 +424,24 @@ export function mergeJavaPacks(inputs: MergeInput[]): MergeResult {
     }
 
     const shadowed: string[] = [];
-    const combined = mergeAdditive(path, contributions.map((c) => c.doc), shadowed);
-    result.vfs.write(path, encoder.encode(JSON.stringify(combined)));
-    result.mergedFiles.push({ path, sources: contributions.length, shadowedKeys: shadowed });
+    let combined: unknown;
+    try {
+      combined = mergeAdditive(path, contributions.map((c) => c.doc), shadowed);
+      result.vfs.write(path, encoder.encode(JSON.stringify(combined)));
+    } catch {
+      // One pathological additive file must not abort the whole merge: fall
+      // back to first-pack-wins bytes and record the conflicts.
+      result.vfs.write(path, first.bytes);
+      for (const loser of contributions.slice(1)) {
+        if (!sameBytes(first.bytes, loser.bytes)) recordConflict(conflicts, path, first.pack, loser.pack);
+      }
+      continue;
+    }
+    result.mergedFiles.push({
+      path,
+      sources: contributions.length,
+      shadowedKeys: shadowed.slice(0, 64).map((k) => displayKey(k)),
+    });
   }
 
   result.conflicts = [...conflicts.values()];
@@ -364,7 +485,8 @@ function mergeAdditive(path: string, docs: unknown[], shadowed: string[]): unkno
   if (path === "pack.mcmeta" || path.endsWith("/pack.mcmeta")) return mergePackMeta(docs);
   if (/(?:^|\/)assets\/[^/]+\/atlases\//.test(path)) return mergeListField(docs, "sources");
   if (/(?:^|\/)assets\/[^/]+\/font\//.test(path)) return mergeListField(docs, "providers");
-  // sounds.json and lang: flat key -> value maps; first pack wins a shared key.
+  if (/(?:^|\/)assets\/[^/]+\/sounds\.json$/.test(path)) return mergeSounds(docs, shadowed);
+  // lang: flat key -> value maps; first pack wins a shared key.
   return mergeKeys(docs, shadowed);
 }
 
@@ -374,16 +496,132 @@ function mergeAdditive(path: string, docs: unknown[], shadowed: string[]): unkno
  * every pack's entries survived when one pack's value was dropped.
  */
 function mergeKeys(docs: unknown[], shadowed: string[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const seenShadowed = new Set<string>();
   for (const doc of docs) {
     const obj = asRecord(doc);
     if (obj === undefined) continue;
     for (const [key, value] of Object.entries(obj)) {
-      if (key in out) {
-        if (!shadowed.includes(key)) shadowed.push(key);
+      if (Object.hasOwn(out, key)) {
+        if (!seenShadowed.has(key)) {
+          seenShadowed.add(key);
+          shadowed.push(key);
+        }
         continue;
       }
-      out[key] = value;
+      setOwn(out, key, value);
+    }
+  }
+  return out;
+}
+
+/**
+ * True when a parsed value can be merged and re-serialised safely. Native
+ * JSON.parse accepts extremely deep input (~200k brackets); `JSON.stringify`
+ * on it throws RangeError, which used to abort conversion or fail a pack
+ * (R3-F02). Values past the depth cap are treated as unparseable so the
+ * existing fallback (first pack's bytes + conflict note) applies.
+ */
+function mergeSafe(value: unknown, maxDepth = 150): boolean {
+  const stack: [unknown, number][] = [[value, 0]];
+  while (stack.length > 0) {
+    const [v, d] = stack.pop()!;
+    if (v === null || typeof v !== "object") continue;
+    if (d > maxDepth) return false;
+    if (Array.isArray(v)) {
+      for (const x of v) stack.push([x, d + 1]);
+    } else {
+      for (const x of Object.values(v as Record<string, unknown>)) stack.push([x, d + 1]);
+    }
+  }
+  return true;
+}
+
+/** Display a shadowed key safely in a report note (length + control chars). */
+function displayKey(key: string): string {
+  return safeReportText(key, 120);
+}
+
+/** Define a key as an own data property — `__proto__` included. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/**
+ * Merge Java `sounds.json` files the way the client stacks packs (docs are
+ * ordered highest priority first).
+ *
+ * For a shared event the `sounds` arrays are concatenated (higher-priority
+ * pack's entries first), other event fields keep the first pack's value and
+ * record a shadow. `replace: true` replaces the packs BELOW that document:
+ *  - a higher-priority `replace: true` discards lower packs' sounds and fields
+ *    for that event entirely;
+ *  - a lower-priority `replace: true` does NOT erase a higher pack's event —
+ *    it only stops even-lower packs from contributing (R2-22).
+ */
+function mergeSounds(docs: unknown[], shadowed: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const mergedLists = new Map<string, unknown[]>();
+  /** Events whose defining (higher) document had replace:true — lower docs ignored. */
+  const replacedEvents = new Set<string>();
+  const seenShadowed = new Set<string>();
+  const noteShadow = (key: string): void => {
+    if (!seenShadowed.has(key)) {
+      seenShadowed.add(key);
+      shadowed.push(key);
+    }
+  };
+  for (const doc of docs) {
+    const obj = asRecord(doc);
+    if (obj === undefined) continue;
+    for (const [key, value] of Object.entries(obj)) {
+      const incoming = asRecord(value);
+      const existing = asRecord(out[key]);
+      if (incoming === undefined) {
+        // Non-object event definitions: first wins.
+        if (replacedEvents.has(key)) {
+          noteShadow(key);
+          continue;
+        }
+        if (Object.hasOwn(out, key)) noteShadow(key);
+        else setOwn(out, key, value);
+        continue;
+      }
+      const sounds = Array.isArray(incoming["sounds"]) ? [...(incoming["sounds"] as unknown[])] : [];
+      if (!Object.hasOwn(out, key)) {
+        const copy: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(incoming)) setOwn(copy, k, v);
+        setOwn(copy, "sounds", sounds);
+        setOwn(out, key, copy);
+        mergedLists.set(key, sounds);
+        if (incoming["replace"] === true) replacedEvents.add(key);
+        continue;
+      }
+      if (existing === undefined) {
+        // An earlier non-object definition already owns this event: first wins.
+        noteShadow(key);
+        continue;
+      }
+      if (replacedEvents.has(key)) {
+        // A higher-priority pack replaced the event wholesale: this pack's
+        // definition (sounds AND fields) is not part of the merged event.
+        noteShadow(key);
+        continue;
+      }
+      for (const [k, v] of Object.entries(incoming)) {
+        if (k === "sounds" || k === "replace") continue;
+        if (Object.hasOwn(existing, k)) {
+          if (JSON.stringify(existing[k]) !== JSON.stringify(v)) noteShadow(key);
+        } else {
+          setOwn(existing, k, v);
+        }
+      }
+      const list = mergedLists.get(key) ?? (Array.isArray(existing["sounds"]) ? (existing["sounds"] as unknown[]) : []);
+      list.push(...sounds);
+      setOwn(existing, "sounds", list);
+      mergedLists.set(key, list);
+      // This document's replace discards everything BELOW it, not above it.
+      if (incoming["replace"] === true) replacedEvents.add(key);
     }
   }
   return out;
@@ -395,14 +633,14 @@ function mergeKeys(docs: unknown[], shadowed: string[]): Record<string, unknown>
  * does not get stitched or drawn twice.
  */
 function mergeListField(docs: unknown[], field: string): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   const items: unknown[] = [];
   const seen = new Set<string>();
   for (const doc of docs) {
     const obj = asRecord(doc);
     if (obj === undefined) continue;
     for (const [key, value] of Object.entries(obj)) {
-      if (key !== field && !(key in out)) out[key] = value;
+      if (key !== field && !Object.hasOwn(out, key)) setOwn(out, key, value);
     }
     const list = obj[field];
     if (!Array.isArray(list)) continue;
@@ -428,6 +666,8 @@ function mergeListField(docs: unknown[], field: string): Record<string, unknown>
  * it recomputed from `pack_format` alone, which would narrow it.
  */
 function mergePackMeta(docs: unknown[]): unknown {
+  // Plain objects with defineProperty: "__proto__" stays an own data key
+  // instead of hitting the setter and vanishing from the output (R2-25).
   const out: Record<string, unknown> = {};
   const packSection: Record<string, unknown> = {};
   const overlays: unknown[] = [];
@@ -440,12 +680,12 @@ function mergePackMeta(docs: unknown[]): unknown {
     const obj = asRecord(doc);
     if (obj === undefined) continue;
     for (const [key, value] of Object.entries(obj)) {
-      if (key !== "pack" && key !== "overlays" && !(key in out)) out[key] = value;
+      if (key !== "pack" && key !== "overlays" && !Object.hasOwn(out, key)) setOwn(out, key, value);
     }
     const pack = asRecord(obj["pack"]);
     if (pack !== undefined) {
       for (const [key, value] of Object.entries(pack)) {
-        if (!(key in packSection)) packSection[key] = value;
+        if (!Object.hasOwn(packSection, key)) setOwn(packSection, key, value);
       }
       const declared = formatRange(pack);
       format = pickMax(format, pack["pack_format"]);

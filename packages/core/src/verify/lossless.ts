@@ -3,7 +3,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import { readZipDetailed } from "../io/zip.js";
 import type { VirtualFs } from "../io/vfs.js";
 import { parseLenientJson } from "../java/json.js";
-import { repairPngStream } from "../image/png.js";
+import { precheckPngBytes, repairPngStream } from "../image/png.js";
 
 /**
  * Lossless verifier for the pack optimizer.
@@ -93,7 +93,27 @@ const CONVENTION_FILES = ["pack_icon.png"];
 const TEXTURE_REF = /^textures\/[^"]+$/;
 
 export function verifyLosslessPacks(reference: Uint8Array, optimized: Uint8Array): LosslessReport {
-  return verifyLossless(readZipDetailed(reference).vfs, readZipDetailed(optimized).vfs);
+  const refZip = readZipDetailed(reference);
+  const optZip = readZipDetailed(optimized);
+  const report = verifyLossless(refZip.vfs, optZip.vfs);
+  // An entry the reader could not extract is a file missing from the
+  // comparison. Silently dropping it would let an optimizer deletion hide
+  // behind a corrupt entry (R3 area-1 F9).
+  for (const [side, result] of [
+    ["reference", refZip],
+    ["optimized", optZip],
+  ] as const) {
+    for (const failed of result.failed) {
+      report.issues.push({
+        kind: "undecodable",
+        path: failed.name,
+        detail: `${side} archive entry could not be read: ${failed.reason}`,
+      });
+      report.stats[side === "reference" ? "referenceFiles" : "optimizedFiles"]++;
+    }
+  }
+  report.ok = report.issues.length === 0;
+  return report;
 }
 
 export function verifyLossless(ref: VirtualFs, opt: VirtualFs): LosslessReport {
@@ -180,7 +200,7 @@ function removalAllowed(
   path: string,
   ref: VirtualFs,
   refPixels: PixelIndex,
-  textureRefs: Set<string>,
+  textureRefs: { refs: Set<string>; complete: boolean },
   soundRefs: Set<string>,
   optPixelSet: Set<string>,
 ): "dead-texture" | "dead-sound" | "merged" | string {
@@ -189,7 +209,8 @@ function removalAllowed(
     if (CONVENTION_TEXTURE_ROOTS.some((root) => path.startsWith(root))) {
       return "under a texture root Bedrock loads by path";
     }
-    if (!textureRefs.has(stripPng(path))) return "dead-texture";
+    if (!textureRefs.complete) return "texture reference scan was truncated (deep JSON); cannot prove texture is dead";
+    if (!textureRefs.refs.has(stripPng(path))) return "dead-texture";
     // Referenced: only allowed if an identical texture survives. Whether every
     // reference was actually redirected to it is the JSON comparison's job.
     const key = refPixels.key(path);
@@ -205,15 +226,17 @@ function removalAllowed(
 }
 
 /** Every string in any JSON that looks like a texture path, extension stripped. */
-function collectTextureRefs(vfs: VirtualFs): Set<string> {
+function collectTextureRefs(vfs: VirtualFs): { refs: Set<string>; complete: boolean } {
   const refs = new Set<string>();
-  for (const path of vfs.list({ suffix: ".json" })) {
+  let complete = true;
+  for (const path of vfs.list()) {
+    if (!path.toLowerCase().endsWith(".json")) continue;
     const value = parseLenientJson(vfs.readText(path) ?? "");
-    walkStrings(value, (s) => {
+    if (!walkStrings(value, (s) => {
       if (TEXTURE_REF.test(s)) refs.add(stripPng(s));
-    });
+    })) complete = false;
   }
-  return refs;
+  return { refs, complete };
 }
 
 function collectSoundRefs(vfs: VirtualFs): Set<string> {
@@ -225,12 +248,28 @@ function collectSoundRefs(vfs: VirtualFs): Set<string> {
   return refs;
 }
 
-function walkStrings(value: unknown, visit: (s: string) => void): void {
-  if (typeof value === "string") visit(value);
-  else if (Array.isArray(value)) for (const v of value) walkStrings(v, visit);
-  else if (value !== null && typeof value === "object") {
-    for (const v of Object.values(value as Record<string, unknown>)) walkStrings(v, visit);
+function walkStrings(value: unknown, visit: (s: string) => void, depth = 0): boolean {
+  // Depth cap: deep JSON must not overflow the stack in the verifier. Returns
+  // false when the walk was truncated so callers can fail closed instead of
+  // treating a deeply referenced texture as dead (R3 area-1 F3).
+  if (depth > 200) return false;
+  if (typeof value === "string") {
+    visit(value);
+    return true;
   }
+  if (Array.isArray(value)) {
+    let complete = true;
+    for (const v of value) if (!walkStrings(v, visit, depth + 1)) complete = false;
+    return complete;
+  }
+  if (value !== null && typeof value === "object") {
+    let complete = true;
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      if (!walkStrings(v, visit, depth + 1)) complete = false;
+    }
+    return complete;
+  }
+  return true;
 }
 
 /**
@@ -242,23 +281,33 @@ function walkStrings(value: unknown, visit: (s: string) => void): void {
 function canonicalJson(text: string, pixels: PixelIndex): string | undefined {
   const value = parseLenientJson(text.replace(/^﻿/, ""));
   if (value === undefined) return undefined;
-  const canon = (v: unknown): unknown => {
+  let tooDeep = false;
+  const canon = (v: unknown, depth = 0): unknown => {
+    // Fail closed: returning a shared marker for both sides let deep writes
+    // and removals compare equal (R3 area-1 F3). Flagging the truncation makes
+    // the whole document unverifiable, reported as an issue when bytes differ.
+    if (depth > 200) {
+      tooDeep = true;
+      return null;
+    }
     if (typeof v === "string") {
       if (!TEXTURE_REF.test(v)) return v;
       const path = stripPng(v) + ".png";
       const key = pixels.key(path);
       return key !== undefined ? `<pixels:${key}>` : pixels.has(path) ? `<undecodable:${v}>` : `<missing:${v}>`;
     }
-    if (Array.isArray(v)) return v.map(canon);
+    if (Array.isArray(v)) return v.map((x) => canon(x, depth + 1));
     if (v !== null && typeof v === "object") {
       const out: [string, unknown][] = Object.keys(v as object)
         .sort()
-        .map((k) => [k, canon((v as Record<string, unknown>)[k])]);
+        .map((k) => [k, canon((v as Record<string, unknown>)[k], depth + 1)]);
       return out;
     }
     return v;
   };
-  return JSON.stringify(canon(value));
+  const normalized = canon(value);
+  if (tooDeep) return undefined;
+  return JSON.stringify(normalized);
 }
 
 function firstDifference(a: string, b: string): string {
@@ -339,6 +388,14 @@ function describePixelDiff(a: Uint8Array, b: Uint8Array): string {
  * that is not a decodable PNG.
  */
 export function decodeReferencePng(bytes: Uint8Array): Rgba16Image | undefined {
+  // Validate IHDR + the IDAT stream with the shared fail-closed precheck
+  // before handing bytes to UPNG, whose pako inflate and unfilter are
+  // otherwise unbounded (R2-27).
+  try {
+    precheckPngBytes(bytes);
+  } catch {
+    return undefined;
+  }
   let png: {
     width: number;
     height: number;

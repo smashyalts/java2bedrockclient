@@ -1,5 +1,5 @@
-import { unzlibSync } from "fflate";
 import { zlibAsync } from "@gfx/zopfli";
+import { unzlibBounded } from "../io/inflate.js";
 import { pngChunk } from "./png.js";
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -40,7 +40,9 @@ export async function zopfliRecompressPng(bytes: Uint8Array): Promise<Uint8Array
   const zlibData = concat(idatParts);
   let raw: Uint8Array;
   try {
-    raw = unzlibSync(zlibData);
+    // Bounded inflate: the old `unzlibSync` ran before the MAX_RAW_BYTES check,
+    // so a crafted IDAT could expand to gigabytes before being rejected.
+    raw = unzlibBounded(zlibData, MAX_RAW_BYTES, "PNG IDAT");
   } catch {
     return undefined;
   }

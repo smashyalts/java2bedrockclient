@@ -1,11 +1,8 @@
 /// <reference lib="webworker" />
 import { expose } from "comlink";
-import {
-  convertPack,
-  parseOraxenConfigZips,
-  type ConvertOptions,
-  type ConvertResult,
-} from "@geyser-converter/core";
+import { convertPack, type ConvertOptions, type ConvertResult } from "@geyser-converter/core";
+import { init as initLibdeflate, deflate as libdeflateDeflate } from "libdeflate-wasm";
+import wasmUrl from "libdeflate-wasm/libdeflate.wasm?url";
 import { createEncodePool } from "./encodePool.js";
 import { createZopfliPool, poolSize } from "./zopfliPool.js";
 
@@ -34,57 +31,44 @@ const api: WorkerApi = {
     let hintCount: number | undefined;
     if (configZips !== undefined && configZips.length > 0) {
       onProgress("reading plugin configs", 0, 1);
-      // Config zips are optional, so a bad one must not kill the run. The
-      // parsers call readZipDetailed with no guard, which throws on a truncated
-      // or mis-named archive — previously taking down a conversion whose actual
-      // resource pack was fine, with an error that named neither the file nor
-      // the fact that it was the optional input.
-      let hints;
-      try {
-        hints = parseOraxenConfigZips(configZips);
-      } catch (err) {
-        throw new Error(
-          `A plugin config / datapack zip could not be read (${err instanceof Error ? err.message : String(err)}). ` +
-            `Remove it and convert again — the resource pack itself is unaffected.`,
-        );
-      }
+      // The pipeline parses plugin config zips once (hints + ModelEngine
+      // blueprint scan) and reports unreadable zips with the same friendly
+      // message. Use the received buffers directly — no second full copy.
       options = {
         ...options,
-        baseItemHints: hints.baseItems,
-        displayNameHints: hints.displayNames,
-        equippableHints: hints.equippables,
-        cmdItemKeys: hints.cmdKeys,
-        colorHints: hints.colors,
-        backpackItems: hints.backpacks,
-        furnitureItems: hints.furniture,
-        furnitureTransforms: hints.furnitureTransforms,
+        pluginConfigZips: configZips,
         configZipProvided: true,
-        // Scanned for .bbmodel ModelEngine blueprints (kept raw; hints above are
-        // the parsed form). Copy so the transfer of `bytes` below can't neuter them.
-        pluginConfigZips: configZips.map((z) => z.slice()),
       };
-      hintCount = hints.items;
     }
     // Parallelize the geometry stage's PNG encoding (the conversion hotspot)
     // across a worker pool; workers spawn lazily so small packs pay nothing.
     const encodePool = createEncodePool(poolSize());
-    // Parallelize the slow oxipng max-compression pass across a worker pool so
-    // it finishes in ~1/cores of the single-threaded time. Each job is bounded
-    // by a timeout, so a browser that can't init the wasm keeps the original
-    // bytes and the pass still completes (never freezes).
-    // Spawning is eager (unlike the encode pool), so gate on optimizePack too:
-    // optimizeStage returns immediately when it is off, and booting eight
-    // oxipng wasm workers that are then terminated unused puts wasm init on the
-    // critical path of every earlier stage for nothing.
+    // Browser default: lossless oxipng pass over every PNG (level 2 is fast and
+    // already captures most of the win); maxCompression raises it to the
+    // selected 4–6 level. Each job is bounded by a timeout, so a browser that
+    // cannot init the wasm keeps the original bytes and never freezes.
     onProgress("opening pack", 0, 1);
-    const wantsRecompress = options.maxCompression === true && options.optimizePack !== false;
-    const pool = wantsRecompress ? createZopfliPool(poolSize(), oxipngLevel ?? 4) : undefined;
+    const wantsRecompress = options.optimizePack !== false;
+    const pool = wantsRecompress
+      ? createZopfliPool(poolSize(), options.maxCompression === true ? (oxipngLevel ?? 4) : 2)
+      : undefined;
     options = { ...options, pngEncoder: encodePool };
     if (pool !== undefined) options = { ...options, recompressor: pool };
+
+    // Raw DEFLATE via libdeflate-wasm: measured ~8% smaller and ~5x faster than
+    // fflate level 9 on JSON/text; 64 KB wasm, single-threaded, no special
+    // headers (GitHub Pages compatible). Falls back to fflate on init failure.
+    try {
+      await initLibdeflate(wasmUrl);
+      options = { ...options, zipDeflater: libdeflateDeflate };
+    } catch {
+      // keep core's fflate path
+    }
     try {
       const result = await convertPack(zipBytes, options, (stage, done, total) => {
         onProgress(stage, done, total);
       });
+      hintCount = result.hintCount;
       return { ...result, hintCount };
     } finally {
       pool?.dispose();

@@ -1,8 +1,12 @@
 import { decode } from "fast-png";
 import UPNG from "upng-js";
-import { unzlibSync, zlibSync } from "fflate";
+import { zlibSync } from "fflate";
+import { Inflate as PakoInflate } from "pako";
+import { DecompressionLimitError, unzlibBounded } from "../io/inflate.js";
+import { DEFAULT_LIMITS } from "../policy.js";
 import { timeOp } from "../report/timings.js";
 import { crc32 } from "../util/crc32.js";
+import type { ImageCache } from "./textureCache.js";
 
 /** Always 8-bit RGBA. */
 export interface RgbaImage {
@@ -27,7 +31,7 @@ export function decodePng(bytes: Uint8Array): RgbaImage {
 export function decodeCached(
   read: (path: string) => Uint8Array | undefined,
   path: string,
-  cache: Map<string, RgbaImage | undefined>,
+  cache: ImageCache,
 ): RgbaImage | undefined {
   if (cache.has(path)) return cache.get(path);
   const bytes = read(path);
@@ -56,7 +60,7 @@ export function decodeCached(
 export function decodeCachedForEdit(
   read: (path: string) => Uint8Array | undefined,
   path: string,
-  cache: Map<string, RgbaImage | undefined>,
+  cache: ImageCache,
 ): RgbaImage | undefined {
   const image = decodeCached(read, path, cache);
   return image === undefined ? undefined : cloneImage(image);
@@ -68,6 +72,16 @@ export function cloneImage(image: RgbaImage): RgbaImage {
 }
 
 function decodePngUntimed(bytes: Uint8Array): RgbaImage {
+  // Structural validation FIRST, fail-closed (R2-01/R2-11):
+  //  - the first chunk must be a valid 13-byte IHDR (fast-png would accept one
+  //    after a dummy chunk and skip every cap below);
+  //  - the IDAT must be a plain zlib stream (a gzip-wrapped IDAT is rejected by
+  //    the zlib header check, closing the fail-open where fflate's non-limit
+  //    errors were swallowed and fast-png's pako auto-detected gzip);
+  //  - the deflate stream is measured with the SAME pako engine the decoder
+  //    uses, bounded to the scanline size, before fast-png sees it. There is no
+  //    error class that falls through to an uncapped decode any more.
+  precheckPngBytes(bytes);
   let img;
   try {
     img = decode(bytes);
@@ -81,6 +95,11 @@ function decodePngUntimed(bytes: Uint8Array): RgbaImage {
     img = decode(repaired);
   }
   const { width, height, depth, channels } = img;
+  // Re-check after decode: a PNG whose IHDR was missing/corrupt at the header
+  // check must still not allocate unbounded RGBA.
+  if (width > MAX_PNG_DIM || height > MAX_PNG_DIM || width * height > MAX_PNG_PIXELS) {
+    throw new Error(`PNG ${width}x${height} exceeds the supported limit (${MAX_PNG_DIM}px side, ${MAX_PNG_PIXELS} pixels)`);
+  }
   const out = new Uint8Array(width * height * 4);
   const palette = img.palette as number[][] | undefined;
   // Palette alpha can come from tRNS as a separate per-index array.
@@ -150,17 +169,93 @@ function decodePngUntimed(bytes: Uint8Array): RgbaImage {
   return { width, height, data: out };
 }
 
+interface PngChunks {
+  before: Uint8Array[];
+  after: Uint8Array[];
+  idat: Uint8Array[];
+}
+
 /**
- * Rebuild a PNG's IDAT stream so its zlib checksum is valid, leaving every other
- * chunk untouched. `unzlibSync` inflates without verifying the trailing adler32,
- * so a pack whose textures were written with a bogus checksum still decodes.
- * Returns undefined when the file isn't a PNG or the deflate data is truly
- * unrecoverable — callers then treat it as a broken texture.
+ * Fail-closed structural + inflate-size precheck for any PNG decoder that
+ * would otherwise inflate the IDAT with an unbounded pako (fast-png, UPNG).
+ * Throws when the file is not a valid, size-bounded PNG. Exported for the
+ * lossless verifier, which keeps UPNG for its 16-bit output.
  */
-export function repairPngStream(bytes: Uint8Array): Uint8Array | undefined {
+/** Cap on an inflated ancillary PNG text/profile chunk (iCCP, zTXt, iTXt). */
+const MAX_PNG_ANCILLARY_BYTES = DEFAULT_LIMITS.pngAncillaryBytes;
+
+/**
+ * Bound-inflate every compressed ancillary chunk before a decoder sees it.
+ * Only iCCP / zTXt / compressed iTXt carry zlib streams; unknown chunks pass.
+ */
+function assertAncillaryWithinLimit(bytes: Uint8Array): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const end = offset + 12 + length;
+    if (end > bytes.length) return; // malformed; the IDAT check/decoder reports it
+    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
+    const data = bytes.subarray(offset + 8, offset + 8 + length);
+    try {
+      if (type === "iCCP") {
+        const nul = data.indexOf(0);
+        if (nul >= 0 && nul + 2 < data.length) {
+          unzlibBounded(data.subarray(nul + 2), MAX_PNG_ANCILLARY_BYTES, "PNG iCCP profile");
+        }
+      } else if (type === "zTXt") {
+        const nul = data.indexOf(0);
+        if (nul >= 0 && nul + 2 <= data.length) {
+          unzlibBounded(data.subarray(nul + 2), MAX_PNG_ANCILLARY_BYTES, "PNG zTXt text");
+        }
+      } else if (type === "iTXt") {
+        const nul = data.indexOf(0);
+        if (nul >= 0 && nul + 3 <= data.length && data[nul + 1] === 1) {
+          // keyword\0 compFlag compMethod language\0 translated\0 text
+          let p = nul + 3;
+          const langEnd = data.indexOf(0, p);
+          p = langEnd < 0 ? data.length : langEnd + 1;
+          const transEnd = data.indexOf(0, p);
+          p = transEnd < 0 ? data.length : transEnd + 1;
+          if (p < data.length) unzlibBounded(data.subarray(p), MAX_PNG_ANCILLARY_BYTES, "PNG iTXt text");
+        }
+      }
+    } catch (err) {
+      if (err instanceof DecompressionLimitError) {
+        throw new Error(`PNG ${type} chunk expands past the ${MAX_PNG_ANCILLARY_BYTES} byte limit (refusing possible decompression bomb)`);
+      }
+      // Corrupt ancillary stream: let the decoder decide, as long as it was bounded.
+    }
+    offset = end;
+    if (type === "IEND") break;
+  }
+}
+
+export function precheckPngBytes(bytes: Uint8Array): PngHeader {
+  const header = readPngHeader(bytes);
+  if (header === undefined) throw new Error("not a PNG file, or its first chunk is not a valid IHDR");
+  assertPngSize(header);
+  // fast-png also inflates ancillary text/profile chunks (iCCP/zTXt/iTXt) with
+  // unbounded pako. Validate those streams now too, fail-closed (R3 perf).
+  assertAncillaryWithinLimit(bytes);
+  const idat = collectIdatChunks(bytes);
+  try {
+    assertPngIdatWithinLimit(idat, header, pngRawLimit(header));
+  } catch (err) {
+    if (err instanceof DecompressionLimitError) {
+      throw new Error(
+        `PNG ${header.width}x${header.height}: IDAT expands past its scanline size (refusing possible decompression bomb)`,
+      );
+    }
+    throw err;
+  }
+  return header;
+}
+
+/** Split a PNG into chunks around its IDAT runs; undefined when not a readable PNG. */
+function readPngChunks(bytes: Uint8Array): PngChunks | undefined {
   if (bytes.length < 8) return undefined;
   for (let i = 0; i < PNG_SIGNATURE.length; i++) if (bytes[i] !== PNG_SIGNATURE[i]) return undefined;
-
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const before: Uint8Array[] = [];
   const after: Uint8Array[] = [];
@@ -177,16 +272,29 @@ export function repairPngStream(bytes: Uint8Array): Uint8Array | undefined {
     if (type === "IEND") break;
   }
   if (idat.length === 0) return undefined;
+  return { before, after, idat };
+}
 
-  const stream = concat(idat);
+/**
+ * Rebuild a PNG's IDAT stream so its zlib checksum is valid, leaving every other
+ * chunk untouched. `unzlibSync` inflates without verifying the trailing adler32,
+ * so a pack whose textures were written with a bogus checksum still decodes.
+ * Returns undefined when the file isn't a PNG or the deflate data is truly
+ * unrecoverable — callers then treat it as a broken texture.
+ */
+export function repairPngStream(bytes: Uint8Array): Uint8Array | undefined {
+  const chunks = readPngChunks(bytes);
+  if (chunks === undefined) return undefined;
+  const header = readPngHeader(bytes);
+  if (header === undefined || !pngSizeOk(header)) return undefined;
   let raw: Uint8Array;
   try {
-    raw = unzlibSync(stream);
+    raw = unzlibBounded(concat(chunks.idat), pngRawLimit(header), "PNG IDAT");
   } catch {
     return undefined;
   }
   const rebuilt = pngChunk("IDAT", zlibSync(raw, { level: 1 }));
-  return concat([PNG_SIGNATURE, ...before, rebuilt, ...after]);
+  return concat([PNG_SIGNATURE, ...chunks.before, rebuilt, ...chunks.after]);
 }
 
 /**
@@ -194,49 +302,230 @@ export function repairPngStream(bytes: Uint8Array): Uint8Array | undefined {
  * case return a rebuilt copy. Textures copied byte-for-byte into the Bedrock
  * pack go through here so a pack that only Minecraft's lenient loader accepts
  * doesn't ship textures Bedrock may refuse.
+ *
+ * One chunk walk and one inflate: the checksum probe used to inflate the IDAT
+ * stream, and the repair then inflated the same stream a second time.
  */
 export function sanitizePng(bytes: Uint8Array): Uint8Array {
-  return pngChecksumValid(bytes) ? bytes : repairPngStream(bytes) ?? bytes;
-}
-
-function pngChecksumValid(bytes: Uint8Array): boolean {
-  if (bytes.length < 8) return true;
-  for (let i = 0; i < PNG_SIGNATURE.length; i++) if (bytes[i] !== PNG_SIGNATURE[i]) return true;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const idat: Uint8Array[] = [];
-  let offset = 8;
-  while (offset + 8 <= bytes.length) {
-    const length = view.getUint32(offset);
-    const end = offset + 12 + length;
-    if (end > bytes.length) return true;
-    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
-    if (type === "IDAT") idat.push(bytes.subarray(offset + 8, offset + 8 + length));
-    offset = end;
-    if (type === "IEND") break;
-  }
-  if (idat.length === 0) return true;
-  const stream = concat(idat);
-  if (stream.length < 6) return true;
+  const chunks = readPngChunks(bytes);
+  if (chunks === undefined) return bytes;
+  const stream = concat(chunks.idat);
+  if (stream.length < 6) return bytes;
+  const header = readPngHeader(bytes);
+  if (header === undefined || !pngSizeOk(header)) return bytes;
   try {
-    const raw = unzlibSync(stream);
+    const raw = unzlibBounded(stream, pngRawLimit(header), "PNG IDAT");
     const stored = new DataView(stream.buffer, stream.byteOffset, stream.byteLength).getUint32(stream.length - 4);
-    return stored === adler32(raw);
+    if (stored === adler32(raw)) return bytes;
+    const rebuilt = pngChunk("IDAT", zlibSync(raw, { level: 1 }));
+    return concat([PNG_SIGNATURE, ...chunks.before, rebuilt, ...chunks.after]);
   } catch {
-    return true; // Not repairable either — leave it to the decoder to report.
+    return bytes; // Not repairable either — leave it to the decoder to report.
   }
 }
 
 function adler32(bytes: Uint8Array): number {
   let a = 1;
   let b = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    a = (a + bytes[i]!) % 65521;
-    b = (b + a) % 65521;
+  // Deferred modulus: NMAX = 5552 is the largest run that cannot overflow a
+  // 32-bit accumulator (per zlib's adler32). One modulo per 5552 bytes instead
+  // of two per byte took a 512² PNG from 4.9 ms to sub-millisecond (R3 perf).
+  let i = 0;
+  while (i < bytes.length) {
+    const end = Math.min(i + 5552, bytes.length);
+    for (; i < end; i++) {
+      a += bytes[i]!;
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
   }
   return ((b << 16) | a) >>> 0;
 }
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Largest side length accepted for any decoded PNG. */
+export const MAX_PNG_DIM = DEFAULT_LIMITS.pngDim;
+/** Largest pixel count accepted for any decoded PNG (32 Mpx ≈ 128 MB RGBA). */
+export const MAX_PNG_PIXELS = DEFAULT_LIMITS.pngPixels;
+/**
+ * Fallback inflate cap when a PNG's IHDR is unreadable. Also covers a valid
+ * 16-bit RGBA image at the full 32 Mpx cap: 8 bytes/pixel + one filter byte
+ * per row (16384×2048 → 268,437,504 bytes, which the old 256 MiB cap wrongly
+ * rejected as a bomb, R2-31).
+ */
+const MAX_PNG_RAW_BYTES = DEFAULT_LIMITS.pngRawBytes;
+
+export interface PngHeader {
+  width: number;
+  height: number;
+  bitDepth: number;
+  colorType: number;
+  interlace: number;
+}
+
+/** Valid bit depths per PNG colour type. */
+const VALID_DEPTHS: Record<number, readonly number[]> = {
+  0: [1, 2, 4, 8, 16],
+  2: [8, 16],
+  3: [1, 2, 4, 8],
+  4: [8, 16],
+  6: [8, 16],
+};
+
+/**
+ * Read the IHDR fields without decoding the image. Strict: the PNG signature
+ * must be present and the IHDR must be the FIRST chunk (the spec requires it,
+ * and fast-png would otherwise accept it after a dummy chunk — skipping every
+ * dimension cap, R2-11). Returns undefined for anything else.
+ */
+export function readPngHeader(bytes: Uint8Array): PngHeader | undefined {
+  if (bytes.length < 33) return undefined;
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) if (bytes[i] !== PNG_SIGNATURE[i]) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(8) !== 13) return undefined;
+  if (bytes[12] !== 0x49 || bytes[13] !== 0x48 || bytes[14] !== 0x44 || bytes[15] !== 0x52) return undefined;
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  const bitDepth = bytes[24]!;
+  const colorType = bytes[25]!;
+  const compression = bytes[26]!;
+  const filter = bytes[27]!;
+  const interlace = bytes[28]!;
+  const depths = VALID_DEPTHS[colorType];
+  if (depths === undefined || !depths.includes(bitDepth)) return undefined;
+  if (compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) return undefined;
+  return { width, height, bitDepth, colorType, interlace };
+}
+
+function pngSizeOk(header: PngHeader): boolean {
+  const { width, height } = header;
+  return width > 0 && height > 0 && width <= MAX_PNG_DIM && height <= MAX_PNG_DIM && width * height <= MAX_PNG_PIXELS;
+}
+
+function assertPngSize(header: PngHeader): void {
+  if (!pngSizeOk(header)) {
+    throw new Error(
+      `PNG ${header.width}x${header.height} exceeds the supported limit (${MAX_PNG_DIM}px side, ${MAX_PNG_PIXELS} pixels)`,
+    );
+  }
+}
+
+/**
+ * Upper bound on the inflated IDAT stream: one filter byte + the scanline bytes
+ * per row, plus slack for Adam7 interlacing (which adds up to 7 extra passes).
+ */
+function pngRawLimit(header: PngHeader): number {
+  const channels = header.colorType === 0 ? 1 : header.colorType === 2 ? 3 : header.colorType === 3 ? 1 : header.colorType === 4 ? 2 : 4;
+  const rowBytes = Math.ceil((header.width * channels * header.bitDepth) / 8);
+  const expected = header.height * (rowBytes + 1);
+  return Math.min(MAX_PNG_RAW_BYTES, expected + 4096 + header.height * 8);
+}
+
+/**
+ * Walk every chunk of a structurally valid PNG and return its IDAT payload
+ * slices (no concatenation, so chunked IDAT cannot double memory). Throws on a
+ * truncated or malformed chunk stream.
+ */
+function collectIdatChunks(bytes: Uint8Array): Uint8Array[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const idat: Uint8Array[] = [];
+  let offset = 8;
+  let sawIhdr = false;
+  let sawIend = false;
+  while (offset + 8 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const end = offset + 12 + length;
+    if (end > bytes.length) throw new Error("PNG chunk extends past the end of the file");
+    const type = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
+    if (!sawIhdr) {
+      if (type !== "IHDR" || length !== 13) throw new Error("PNG first chunk is not IHDR");
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      idat.push(bytes.subarray(offset + 8, offset + 8 + length));
+    } else if (type === "IEND") {
+      sawIend = true;
+      break;
+    }
+    offset = end;
+  }
+  if (!sawIhdr) throw new Error("PNG has no IHDR chunk");
+  if (idat.length === 0) throw new Error("PNG has no IDAT chunk");
+  void sawIend; // a missing IEND is tolerated (decoder stops at EOF)
+  return idat;
+}
+
+/**
+ * Measure a PNG's IDAT stream with the same pako engine fast-png uses, but in
+ * raw-deflate streaming mode so we can (a) reject gzip-wrapped IDATs and zlib
+ * dictionaries up front and (b) count output bytes and abort the instant they
+ * pass `limit` (R2-01). Output is discarded chunk by chunk. Throws on any
+ * invalid stream — nothing falls through to an uncapped decode.
+ */
+function assertPngIdatWithinLimit(idat: Uint8Array[], header: PngHeader, limit: number): void {
+  let total = 0;
+  for (const chunk of idat) total += chunk.length;
+  if (total < 6) throw new Error("PNG IDAT is too short to be a zlib stream");
+  const byteAt = (index: number): number => {
+    let at = 0;
+    for (const chunk of idat) {
+      if (index < at + chunk.length) return chunk[index - at]!;
+      at += chunk.length;
+    }
+    return 0;
+  };
+  const cmf = byteAt(0);
+  const flg = byteAt(1);
+  const method = cmf & 0x0f;
+  const window = cmf >> 4;
+  if (method !== 8 || window > 7 || ((cmf << 8) | flg) % 31 !== 0 || (flg & 0x20) !== 0) {
+    throw new Error("PNG IDAT is not a valid zlib stream (gzip-wrapped or dictionary-based streams are rejected)");
+  }
+  // Raw deflate body: skip the 2-byte zlib header and the trailing 4-byte adler.
+  const bodyStart = 2;
+  const bodyEnd = total - 4;
+  if (bodyEnd <= bodyStart) throw new Error("PNG IDAT has no deflate body");
+  interface PakoStream {
+    onData: (chunk: Uint8Array) => void;
+    push(data: Uint8Array, final?: boolean): boolean;
+    err: number;
+    msg: string;
+  }
+  const inflator = new PakoInflate({ raw: true, chunkSize: 65536 }) as unknown as PakoStream;
+  let produced = 0;
+  let exceeded = false;
+  inflator.onData = (chunk: Uint8Array) => {
+    produced += chunk.length;
+    if (produced > limit) {
+      exceeded = true;
+      throw new DecompressionLimitError(`PNG IDAT (${header.width}x${header.height})`, limit);
+    }
+  };
+  let at = 0;
+  let fedLast = false;
+  try {
+    for (let i = 0; i < idat.length; i++) {
+      const chunk = idat[i]!;
+      const chunkEnd = at + chunk.length;
+      const from = Math.max(bodyStart, at);
+      const to = Math.min(bodyEnd, chunkEnd);
+      if (to > from) {
+        const last = to === bodyEnd;
+        const ok = inflator.push(chunk.subarray(from - at, to - at), last);
+        if (last) fedLast = true;
+        if (!ok) throw new Error(`invalid PNG deflate stream${inflator.msg ? `: ${inflator.msg}` : ""}`);
+      }
+      at = chunkEnd;
+    }
+  } catch (err) {
+    if (exceeded && err instanceof DecompressionLimitError) throw err;
+    if (err instanceof DecompressionLimitError) throw err;
+    throw new Error(`invalid PNG deflate stream${inflator.msg ? `: ${inflator.msg}` : ""}`);
+  }
+  if (!fedLast) throw new Error("PNG IDAT has no deflate body");
+  if (inflator.err !== 0) throw new Error(`invalid PNG deflate stream (${inflator.msg || inflator.err})`);
+}
 
 function concat(parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));

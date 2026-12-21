@@ -1,6 +1,6 @@
 import type { ConversionContext, PipelineStage } from "../context.js";
 import { parseLenientJson } from "../../java/json.js";
-import { decodePng, encodePng, type RgbaImage } from "../../image/png.js";
+import { decodePng, encodePng, readPngHeader, type RgbaImage } from "../../image/png.js";
 import { fastHash } from "../../util/hash.js";
 
 /**
@@ -76,16 +76,12 @@ function pngBitDepth(bytes: Uint8Array): number {
   return bytes.length >= 25 ? bytes[24]! : 0;
 }
 
-/** width*height straight from the IHDR, or a nominal size when unreadable. */
+/** width*height straight from a validated PNG IHDR, or a nominal size otherwise. */
 function pngPixelCount(bytes: Uint8Array | undefined): number {
-  if (bytes === undefined || bytes.length < 24) return 16 * 16;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = view.getUint32(16);
-  const height = view.getUint32(20);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return 16 * 16;
-  }
-  return width * height;
+  if (bytes === undefined) return 16 * 16;
+  const header = readPngHeader(bytes);
+  if (header === undefined) return 16 * 16;
+  return header.width * header.height;
 }
 
 export const optimizeStage: PipelineStage = {
@@ -132,6 +128,9 @@ export const optimizeStage: PipelineStage = {
     // --- 1. Merge duplicate textures (all paths, not just geyser_custom). ---
     // References use the path without extension (attachables, item_texture,
     // terrain_texture, render controllers all point at "textures/..../name").
+    // The 64-bit FNV hash is only an index: two different images can collide,
+    // and merging on the hash alone would silently replace one with another.
+    // Every candidate is compared byte-for-byte before anything is deleted.
     const byHash = new Map<string, string>();
     const rewrites = new Map<string, string>();
     let merged = 0;
@@ -144,11 +143,12 @@ export const optimizeStage: PipelineStage = {
       const canonical = byHash.get(hash);
       if (canonical === undefined) {
         byHash.set(hash, path);
-      } else {
+      } else if (sameBytes(ctx.bedrock.read(canonical), bytes)) {
         ctx.bedrock.delete(path);
         rewrites.set(stripExt(path), stripExt(canonical));
         merged++;
       }
+      // Hash collision with different content: keep both files untouched.
     }
 
     // --- 2. Re-encode passthrough textures, keep the smaller encode. ---
@@ -171,7 +171,11 @@ export const optimizeStage: PipelineStage = {
     // stitched chest composites all fall in that bucket.
     const passthrough = ctx.bedrock
       .list({ suffix: ".png" })
-      .filter((p) => !GENERATED_PNG_PREFIXES.some((prefix) => p.startsWith(prefix)));
+      .filter(
+        (p) =>
+          ctx.bedrock.originOf(p)?.origin !== "generated" &&
+          !GENERATED_PNG_PREFIXES.some((prefix) => p.startsWith(prefix)),
+      );
     const encoder = ctx.options.pngEncoder;
     for (const batch of chunkByPixels(ctx, passthrough)) {
       const decoded: { path: string; origLen: number; image: RgbaImage }[] = [];
@@ -185,13 +189,25 @@ export const optimizeStage: PipelineStage = {
         }
       }
       if (decoded.length === 0) continue;
-      const encoded =
-        encoder !== undefined && decoded.length >= ENCODE_POOL_MIN
-          ? await encoder.encode(decoded.map((d) => d.image))
-          : decoded.map((d) => encodePng(d.image));
+      let encoded: (Uint8Array | undefined)[] | undefined;
+      if (encoder !== undefined && decoded.length >= ENCODE_POOL_MIN) {
+        try {
+          encoded = await encoder.encode(decoded.map((d) => d.image));
+        } catch {
+          encoded = undefined;
+        }
+      }
       decoded.forEach((d, j) => {
-        if (encoded[j]!.length < d.origLen) {
-          ctx.bedrock.write(d.path, encoded[j]!);
+        let bytes = encoded?.[j];
+        if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+          try {
+            bytes = encodePng(d.image);
+          } catch {
+            return; // keep the original file untouched
+          }
+        }
+        if (bytes.length < d.origLen) {
+          ctx.bedrock.write(d.path, bytes);
           reencoded++;
         }
       });
@@ -207,7 +223,11 @@ export const optimizeStage: PipelineStage = {
         if (text === undefined) continue;
         const value = parseLenientJson(text);
         if (value === undefined) continue; // never corrupt a file we can't parse
-        ctx.bedrock.writeText(path, JSON.stringify(rewriteStrings(value, rewrites)));
+        const state = { changed: false };
+        const rewritten = rewriteStrings(value, rewrites, state);
+        // Only write files whose text actually changed (R3 perf): rewriting all
+        // JSON on every merge re-minified and re-encoded every manifest.
+        if (state.changed) ctx.bedrock.writeText(path, JSON.stringify(rewritten));
       }
     }
 
@@ -220,7 +240,7 @@ export const optimizeStage: PipelineStage = {
     // packs are mostly small sprites, and on a real pack the files under the
     // floor held a third of what oxipng could save (3.4% more off the PNGs).
     let zopflied = 0;
-    if (ctx.options.maxCompression) {
+    if (ctx.options.maxCompression || ctx.options.recompressor !== undefined) {
       const floor = ctx.options.recompressor !== undefined ? 0 : ZOPFLI_MIN_BYTES;
       const candidates: { path: string; bytes: Uint8Array }[] = [];
       for (const path of ctx.bedrock.list({ suffix: ".png" })) {
@@ -261,11 +281,14 @@ export const optimizeStage: PipelineStage = {
 
     const after = packSize(ctx);
     if (before > after) {
-      const zopfliNote = !ctx.options.maxCompression
-        ? "max compression off (enable it for a further ~5–7% off the pack)"
-        : zopflied === 0 && ctx.options.recompressor !== undefined
-          ? "0 recompressed — this browser could not run the optimizer wasm; use the CLI/API for guaranteed max compression"
-          : `${zopflied} texture(s) recompressed`;
+      const zopfliNote =
+        ctx.options.recompressor !== undefined
+          ? zopflied === 0
+            ? "PNG optimizer pool returned no smaller files (wasm unavailable or already optimal)"
+            : `${zopflied} texture(s) losslessly optimized with oxipng`
+          : !ctx.options.maxCompression
+            ? "max compression off (enable it for a further ~5–7% off the pack)"
+            : `${zopflied} texture(s) recompressed`;
       ctx.report.converted("optimize", "lossless pack optimization", [
         `${swept} unreferenced texture(s) removed, ${merged} duplicate texture(s) merged, ${reencoded} texture(s) re-encoded smaller, ${zopfliNote}, JSON minified — ${formatBytes(before - after)} saved (${before} → ${after} bytes uncompressed)`,
       ]);
@@ -275,6 +298,12 @@ export const optimizeStage: PipelineStage = {
 
 function stripExt(path: string): string {
   return path.replace(/\.png$/, "");
+}
+
+function sameBytes(a: Uint8Array | undefined, b: Uint8Array): boolean {
+  if (a === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 /**
@@ -304,18 +333,42 @@ function isVanillaTexturePath(path: string): boolean {
 
 /**
  * Every texture path (without extension) referenced by any JSON in the pack.
- * A regex sweep over the raw text catches every reference form — item_texture
- * and terrain_texture values, attachable `textures` maps, flipbook_texture
- * entries — without having to know each schema. References omit the extension;
- * we normalize both sides by stripping `.png`.
+ * The JSON is parsed and only string values/keys are searched: a raw-text
+ * regex missed texture names containing characters outside
+ * `[A-Za-z0-9_\-./]` (spaces, `+`, `#`, non-ASCII) and could then sweep a
+ * file that was still referenced. Each string is still scanned for embedded
+ * `textures/...` substrings, because a few fields carry surrounding text.
+ * Unparsable JSON falls back to the raw regex.
  */
 function collectReferencedTextures(ctx: ConversionContext): Set<string> {
   const referenced = new Set<string>();
   const re = /textures\/[A-Za-z0-9_\-./]+/g;
+  const scanString = (s: string): void => {
+    const trimmed = s.trim();
+    if (trimmed.startsWith("textures/") && !/\s/.test(trimmed)) referenced.add(stripExt(trimmed));
+    for (const match of s.matchAll(re)) referenced.add(stripExt(match[0]));
+  };
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") {
+      scanString(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+    } else if (value !== null && typeof value === "object") {
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        scanString(key);
+        walk(val);
+      }
+    }
+  };
   for (const path of ctx.bedrock.list({ suffix: ".json" })) {
     const text = ctx.bedrock.readText(path);
     if (text === undefined) continue;
-    for (const match of text.matchAll(re)) referenced.add(stripExt(match[0]));
+    const value = parseLenientJson(text);
+    if (value === undefined) {
+      for (const match of text.matchAll(re)) referenced.add(stripExt(match[0]));
+      continue;
+    }
+    walk(value);
   }
   return referenced;
 }
@@ -323,14 +376,35 @@ function collectReferencedTextures(ctx: ConversionContext): Set<string> {
 /** Every .ogg path referenced by sound_definitions.json (with extension). */
 function collectReferencedSounds(ctx: ConversionContext): Set<string> {
   const referenced = new Set<string>();
+  const re = /sounds\/[A-Za-z0-9_\-./]+/g;
+  const scanString = (s: string): void => {
+    const trimmed = s.trim();
+    if (trimmed.startsWith("sounds/") && !/\s/.test(trimmed)) referenced.add(trimmed + ".ogg");
+    for (const match of s.matchAll(re)) referenced.add(match[0] + ".ogg");
+  };
+  const walk = (value: unknown): void => {
+    if (typeof value === "string") {
+      scanString(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+    } else if (value !== null && typeof value === "object") {
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        scanString(key);
+        walk(val);
+      }
+    }
+  };
   for (const path of ctx.bedrock.list({ suffix: ".json" })) {
     if (!path.includes("sound")) continue;
     const text = ctx.bedrock.readText(path);
     if (text === undefined) continue;
     // sound_definitions.json stores paths as "sounds/ns/path" (no .ogg extension).
-    for (const match of text.matchAll(/sounds\/[A-Za-z0-9_\-./]+/g)) {
-      referenced.add(match[0] + ".ogg");
+    const value = parseLenientJson(text);
+    if (value === undefined) {
+      for (const match of text.matchAll(re)) referenced.add(match[0] + ".ogg");
+      continue;
     }
+    walk(value);
   }
   return referenced;
 }
@@ -349,17 +423,36 @@ function formatBytes(n: number): string {
 }
 
 /** Recursively replace string values that exactly match a rewritten texture path. */
-function rewriteStrings(value: unknown, rewrites: Map<string, string>): unknown {
+function rewriteStrings(
+  value: unknown,
+  rewrites: Map<string, string>,
+  state?: { changed: boolean },
+): unknown {
   if (typeof value === "string") {
-    return rewrites.get(value) ?? value;
+    const hit = rewrites.get(value);
+    if (hit !== undefined) {
+      if (state !== undefined) state.changed = true;
+      return hit;
+    }
+    return value;
   }
   if (Array.isArray(value)) {
-    return value.map((v) => rewriteStrings(v, rewrites));
+    return value.map((v) => rewriteStrings(v, rewrites, state));
   }
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    // Null prototype + defineProperty so a literal "__proto__" key survives
+    // the round-trip as an ordinary data property instead of being dropped
+    // (or, with plain assignment, replacing the object's prototype).
+    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = rewriteStrings(v, rewrites);
+      const hit = rewrites.get(k);
+      if (hit !== undefined && state !== undefined) state.changed = true;
+      Object.defineProperty(out, hit ?? k, {
+        value: rewriteStrings(v, rewrites, state),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }

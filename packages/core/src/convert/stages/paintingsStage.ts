@@ -1,5 +1,6 @@
 import type { ConversionContext, PipelineStage } from "../context.js";
 import { createImage, decodeCached, encodePng, scaleNearest, type RgbaImage } from "../../image/png.js";
+import { own } from "../../util/own.js";
 
 /**
  * Java paintings are individual textures; Bedrock uses the legacy combined
@@ -55,7 +56,9 @@ export const paintingsStage: PipelineStage = {
     const images = new Map<string, RgbaImage>();
     for (const path of paths) {
       const name = path.slice(prefix.length, -".png".length);
-      const slot = PAINTING_SLOTS[name];
+      // Own-property lookup: a custom painting file named constructor.png or
+      // __proto__.png must not read Object.prototype and turn into NaN slots (R-09).
+      const slot = own(PAINTING_SLOTS, name);
       if (slot === undefined) {
         ctx.report.skipped("paintings", path, `unknown painting "${name}" — not in the Bedrock kz.png atlas`);
         continue;

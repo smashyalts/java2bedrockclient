@@ -27,14 +27,26 @@ export function createEncodePool(size: number): PngEncoder & { dispose(): void }
   const count = Math.max(1, size);
   let workers: Worker[] | undefined;
 
+  const spawnWorker = (): Worker =>
+    new Worker(new URL("./encode.worker.ts", import.meta.url), { type: "module" });
+
   const ensureWorkers = (): Worker[] => {
     if (workers === undefined) {
       workers = [];
-      for (let i = 0; i < count; i++) {
-        workers.push(new Worker(new URL("./encode.worker.ts", import.meta.url), { type: "module" }));
-      }
+      for (let i = 0; i < count; i++) workers.push(spawnWorker());
     }
     return workers;
+  };
+
+  /** Terminate a dead worker and replace it in its slot (R3 apps #6). */
+  const recycleWorker = (worker: Worker): Worker | undefined => {
+    if (workers === undefined || disposed) return undefined;
+    const idx = workers.indexOf(worker);
+    if (idx === -1) return undefined;
+    worker.terminate();
+    const replacement = spawnWorker();
+    workers[idx] = replacement;
+    return replacement;
   };
 
   return {
@@ -103,7 +115,10 @@ export function createEncodePool(size: number): PngEncoder & { dispose(): void }
             clearTimeout(timer);
             timers.delete(timer);
             finish(id, undefined); // in-process fallback
-            pump(worker);
+            // A worker that errored is likely dead; reusing it charged 30 s to
+            // every remaining image (R3 apps #6). Replace it before continuing.
+            const replacement = recycleWorker(worker);
+            if (replacement !== undefined) pump(replacement);
           };
           worker.addEventListener("error", onError);
 
@@ -115,7 +130,8 @@ export function createEncodePool(size: number): PngEncoder & { dispose(): void }
             clearTimeout(timer);
             timers.delete(timer);
             finish(id, undefined);
-            pump(worker);
+            const replacement = recycleWorker(worker);
+            if (replacement !== undefined) pump(replacement);
           };
           worker.addEventListener("messageerror", onMessageError);
 
@@ -128,7 +144,8 @@ export function createEncodePool(size: number): PngEncoder & { dispose(): void }
             worker.removeEventListener("error", onError);
             worker.removeEventListener("messageerror", onMessageError);
             finish(id, undefined);
-            pump(worker);
+            const replacement = recycleWorker(worker);
+            if (replacement !== undefined) pump(replacement);
           }, 30000);
           timers.add(timer);
 

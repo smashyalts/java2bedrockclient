@@ -149,10 +149,13 @@ export class JavaPack {
     const aliases = new Map<string, string>();
     for (const path of this.list({ suffix: ".json" })) {
       if (!/^assets\/[^/]+\/atlases\//.test(path)) continue;
-      const atlas = this.readJson<{ sources?: { type?: string; resource?: string; sprite?: string }[] }>(path);
-      for (const source of atlas?.sources ?? []) {
-        if (source.type !== "single" || source.resource === undefined) continue;
-        if (source.sprite === undefined || source.sprite === source.resource) continue;
+      const atlas = this.readJson<{ sources?: unknown }>(path);
+      const sources = atlas !== null && typeof atlas === "object" && Array.isArray(atlas.sources) ? atlas.sources : [];
+      for (const raw of sources) {
+        if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const source = raw as { type?: unknown; resource?: unknown; sprite?: unknown };
+        if (source.type !== "single" || typeof source.resource !== "string") continue;
+        if (typeof source.sprite !== "string" || source.sprite === source.resource) continue;
         const sprite = parseResourceLocation(source.sprite);
         aliases.set(`${sprite.namespace}:${sprite.path}`, source.resource);
       }

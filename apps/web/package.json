@@ -13,6 +13,7 @@
     "@geyser-converter/core": "workspace:*",
     "@jsquash/oxipng": "^2.3.0",
     "comlink": "^4.4.1",
+    "libdeflate-wasm": "1.0.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
