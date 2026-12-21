@@ -111,8 +111,9 @@ export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): 
     let localOffset = view.getUint32(ptr + 42, true) + shift;
     const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLength));
     const extraStart = ptr + 46 + nameLength;
-    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || view.getUint32(ptr + 42, true) === 0xffffffff) {
-      const z = zip64EntrySizes(view, bytes, extraStart, extraLength, uncompressedSize, compressedSize, view.getUint32(ptr + 42, true));
+    const rawOffset = view.getUint32(ptr + 42, true);
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || rawOffset === 0xffffffff) {
+      const z = zip64EntrySizes(view, bytes, extraStart, extraLength, uncompressedSize, compressedSize, rawOffset);
       uncompressedSize = z.uncompressedSize;
       compressedSize = z.compressedSize;
       if (z.localOffset !== 0xffffffff) localOffset = z.localOffset + shift;

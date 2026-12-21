@@ -29,6 +29,11 @@ export interface PngEncodeQueue {
 export function createEncodeQueue(options: EncodeQueueOptions): PngEncodeQueue {
   let jobs: EncodeJob[] = [];
   let queuedPixels = 0;
+  // A batch flushed by the pixel budget can hold just one huge atlas, far
+  // below poolThreshold. Once that budget path uses the pool, keep using it
+  // for later flushes too; the threshold only spares a small pack from
+  // spawning the pool at all.
+  let pooled = false;
 
   const flush = async (): Promise<void> => {
     if (jobs.length === 0) return;
@@ -36,7 +41,8 @@ export function createEncodeQueue(options: EncodeQueueOptions): PngEncodeQueue {
     jobs = [];
     queuedPixels = 0;
     let pngs: (Uint8Array | undefined)[] | undefined;
-    if (options.encoder !== undefined && batch.length >= options.poolThreshold) {
+    if (options.encoder !== undefined && (pooled || batch.length >= options.poolThreshold)) {
+      pooled = true;
       try {
         pngs = await options.encoder.encode(batch.map((j) => j.image));
       } catch (err) {
