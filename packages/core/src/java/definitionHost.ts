@@ -98,9 +98,10 @@ function inferImpl(pack: JavaPack, itemModelId: string): string | undefined {
 }
 
 /** Gather every `property` / `component` string anywhere in the definition. */
-function collect(node: unknown, properties: Set<string>, components: Set<string>): void {
+function collect(node: unknown, properties: Set<string>, components: Set<string>, depth = 0): void {
+  if (depth > 200) return;
   if (Array.isArray(node)) {
-    for (const child of node) collect(child, properties, components);
+    for (const child of node) collect(child, properties, components, depth + 1);
     return;
   }
   const obj = asRecord(node);
@@ -112,6 +113,6 @@ function collect(node: unknown, properties: Set<string>, components: Set<string>
       (key === "property" ? properties : components).add(id);
       continue;
     }
-    collect(value, properties, components);
+    collect(value, properties, components, depth + 1);
   }
 }

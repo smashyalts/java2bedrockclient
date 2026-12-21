@@ -3,7 +3,9 @@ import type { VirtualFs } from "../io/vfs.js";
 import type { ConversionReport } from "../report/report.js";
 import type { Timings } from "../report/timings.js";
 import type { RgbaImage } from "../image/png.js";
+import type { TextureCache } from "../image/textureCache.js";
 import type { FurnitureTransform } from "../java/configShared.js";
+import type { Limits } from "../policy.js";
 
 export interface ConvertOptions {
   /** Bedrock pack name shown in-game; defaults to Java pack description or zip name. */
@@ -111,6 +113,10 @@ export interface ConvertOptions {
    * reads SOURCE_DATE_EPOCH — and the same input converts to the same bytes.
    */
   buildTime?: number;
+  /** Optional browser/WASM raw-deflate implementation (e.g. libdeflate-wasm). */
+  zipDeflater?: (data: Uint8Array, level: number) => Uint8Array;
+  /** Optional resource-policy overrides (see DEFAULT_LIMITS). */
+  limits?: Partial<Limits>;
 }
 
 /** A batch RGBA→PNG encoder; implemented in the web app as a worker pool. */
@@ -164,6 +170,8 @@ export interface ConversionContext {
   java: JavaPack;
   /** Bedrock resource pack under construction. */
   bedrock: VirtualFs;
+  /** Resolved resource-policy caps for this conversion (architecture R1). */
+  limits: Limits;
   options: ConvertOptions;
   report: ConversionReport;
   timings: Timings;
@@ -175,6 +183,8 @@ export interface ConversionContext {
   itemTextures: Map<string, { textures: string }>;
   /** terrain_texture.json entries for custom block textures. */
   terrainTextures: Map<string, { textures: string }>;
+  /** Java block texture id → terrain_texture.json key assigned by blocksStage. */
+  blockTextureKeys: Map<string, string>;
   geyserMappings: GeyserMappingsV2;
   /** Geyser custom blocks mappings (format_version 1), keyed by java block id. */
   geyserBlocks: Record<string, GeyserBlockDefinition>;
@@ -192,7 +202,7 @@ export interface ConversionContext {
    * Shared decoded-texture cache keyed by Java VFS path. Avoids re-decoding
    * the same PNG across the items, blocks, geometry, and optimize stages.
    */
-  textureCache: Map<string, RgbaImage | undefined>;
+  textureCache: TextureCache;
   /**
    * Java texture paths loaded by the geometry stage — used by the flipbook
    * stage to suppress false "skipped" reports for animations that are already
@@ -269,6 +279,12 @@ export interface ConversionContext {
    * it per conversion.
    */
   resolvedModels: Map<string, import("../resolve/modelResolver.js").ResolvedModel | undefined>;
+  /**
+   * Unique path-name registry per generated-file namespace ("icon", "model",
+   * "armor", …). Two pack names that sanitise to the same identifier get
+   * distinct suffixes instead of overwriting each other (R-04).
+   */
+  generatedNames: Map<string, import("../util/generatedName.js").GeneratedNames>;
 }
 
 export interface PendingGeometry {

@@ -77,6 +77,38 @@ const MEDIAN_COVERAGE = 0.75;
  */
 const RESERVED_PAGES = new Set([0x00]);
 
+/** Maximum `chars` rows accepted from one bitmap provider. */
+const MAX_CHARS_ROWS = 256;
+/** Maximum code points accepted per `chars` row. */
+const MAX_CHARS_ROW_CODE_POINTS = 256;
+/** Maximum glyph sheets emitted from one conversion. */
+const MAX_FONT_PAGES = 32;
+
+/** Count code points without spreading the string into an array. */
+function codePointCount(text: string, stopAt = Infinity): number {
+  let n = 0;
+  for (const _ of text) {
+    n++;
+    if (n >= stopAt) break;
+  }
+  return n;
+}
+
+/**
+ * Take at most `max` code points from a string without first materialising all
+ * of them (`[...row]` on a 100 MB row allocated ~1 GB of array slots, R2-19).
+ */
+function limitCodePoints(text: string, max: number): { text: string; truncated: boolean } {
+  let count = 0;
+  for (let i = 0; i < text.length; ) {
+    if (count >= max) return { text: text.slice(0, i), truncated: true };
+    const cp = text.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    count++;
+  }
+  return { text, truncated: false };
+}
+
 /**
  * Converts bitmap font providers into Bedrock glyph page sheets
  * (font/glyph_XX.png — a 16×16 grid of the 256 codepoints in page XX).
@@ -98,63 +130,145 @@ export const fontsStage: PipelineStage = {
     // Pass 1: collect all glyphs with their source regions.
     const placements: GlyphPlacement[] = [];
     const taken = new Set<number>(); // page<<8 | index — first definition wins
+    const consumedFontTextures = new Set<string>();
     let hiddenGlyphs = 0;
+    let placementCapHit = false;
 
     for (const ns of ctx.java.namespaces()) {
       const prefix = `assets/${ns}/font/`;
       for (const path of ctx.java.list({ prefix, suffix: ".json" })) {
         const asset = ctx.java.readJson<FontAsset>(path);
-        if (asset?.providers === undefined) continue;
+        if (!Array.isArray(asset?.providers)) continue;
         let glyphs = 0;
         for (const provider of asset.providers) {
+          // Per-provider isolation (R-27): a malformed provider (null, chars
+          // rows that are not strings, non-array chars) used to throw out of
+          // the stage and discard every glyph collected so far.
+          try {
+          if (provider === null || typeof provider !== "object") {
+            ctx.report.error("fonts", path, "font provider is not an object — skipped");
+            continue;
+          }
           if (provider.type !== "bitmap") {
             ctx.report.skipped("fonts", path, `font provider type "${provider.type}" has no Bedrock equivalent`);
             continue;
           }
-          if (provider.file === undefined || provider.chars === undefined || provider.chars.length === 0) continue;
+          const rawChars: unknown = provider.chars;
+          if (
+            provider.file === undefined ||
+            !Array.isArray(rawChars) ||
+            rawChars.length === 0 ||
+            rawChars.length > MAX_CHARS_ROWS ||
+            !rawChars.every((row) => typeof row === "string")
+          ) {
+            ctx.report.error(
+              "fonts",
+              path,
+              Array.isArray(rawChars) && rawChars.length > MAX_CHARS_ROWS
+                ? `bitmap provider has ${rawChars.length} chars rows (max ${MAX_CHARS_ROWS}) — skipped`
+                : 'bitmap provider has a malformed "chars" table — skipped',
+            );
+            continue;
+          }
+          const chars = rawChars as string[];
 
           const loc = parseResourceLocation(provider.file.replace(/\.png$/, ""));
           const texPath = `assets/${loc.namespace}/textures/${loc.path}.png`;
+          consumedFontTextures.add(texPath);
           const image = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
           if (image === undefined) {
             ctx.report.skipped("fonts", path, `bitmap font texture ${provider.file} missing`);
             continue;
           }
 
-          const ascent = provider.ascent ?? 0;
+          const ascent =
+            typeof provider.ascent === "number" && Number.isFinite(provider.ascent) ? provider.ascent : 0;
           if (Math.abs(ascent) > MAX_SANE_ASCENT) {
-            hiddenGlyphs += provider.chars.reduce((n, row) => n + [...row].length, 0);
+            for (const row of chars) hiddenGlyphs += codePointCount(row);
             continue;
           }
+          const glyphHeight =
+            typeof provider.height === "number" && Number.isFinite(provider.height) && provider.height > 0
+              ? provider.height
+              : 8;
 
-          const rows = provider.chars.length;
-          const cols = [...provider.chars[0]!].length;
+          const rows = chars.length;
+          const cols = codePointCount(limitCodePoints(chars[0]!, MAX_CHARS_ROW_CODE_POINTS).text);
           if (cols === 0) continue;
           const cellW = Math.floor(image.width / cols);
           const cellH = Math.floor(image.height / rows);
+          if (cellW < 1 || cellH < 1) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `bitmap provider grid ${cols}x${rows} exceeds its ${image.width}x${image.height} texture — provider skipped (zero-size cells)`,
+            );
+            continue;
+          }
+          let truncatedGlyphs = 0;
+          let duplicateGlyphs = 0;
+          let nonBmpGlyphs = 0;
 
-          provider.chars.forEach((rowStr, row) => {
-            [...rowStr].forEach((ch, col) => {
+          for (let row = 0; row < chars.length && placements.length < 0x10000; row++) {
+            const limited = limitCodePoints(chars[row]!, MAX_CHARS_ROW_CODE_POINTS);
+            if (limited.truncated) truncatedGlyphs++;
+            let col = 0;
+            for (const ch of limited.text) {
+              if (placements.length >= 0x10000) {
+                placementCapHit = true;
+                break;
+              }
               const cp = ch.codePointAt(0)!;
-              if (cp === 0 || cp === 32) return; // padding chars
-              if (cp > 0xffff) return; // outside glyph page range
+              col++;
+              if (cp === 0 || cp === 32) continue; // padding chars
+              if (cp > 0xffff) {
+                nonBmpGlyphs++;
+                continue; // outside glyph page range
+              }
               const key = cp;
-              if (taken.has(key)) return;
+              if (taken.has(key)) {
+                duplicateGlyphs++;
+                continue;
+              }
               taken.add(key);
               placements.push({
                 page: cp >> 8,
                 index: cp & 0xff,
                 image,
-                sx: col * cellW,
+                sx: (col - 1) * cellW,
                 sy: row * cellH,
                 w: cellW,
                 h: cellH,
                 ascent,
-                height: provider.height ?? 8,
+                height: glyphHeight,
               });
               glyphs++;
-            });
-          });
+            }
+          }
+          if (truncatedGlyphs > 0) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `${truncatedGlyphs} chars row(s) longer than ${MAX_CHARS_ROW_CODE_POINTS} code points were truncated`,
+            );
+          }
+          if (duplicateGlyphs > 0) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `${duplicateGlyphs} duplicate glyph codepoint(s) — the first provider definition wins (R3 LG-19)`,
+            );
+          }
+          if (nonBmpGlyphs > 0) {
+            ctx.report.approximated(
+              "fonts",
+              path,
+              `${nonBmpGlyphs} non-BMP glyph(s) (above U+FFFF) cannot be placed on a Bedrock 16×16 glyph page (R3 LG-19)`,
+            );
+          }
+          } catch (err) {
+            ctx.report.error("fonts", path, err instanceof Error ? err.message : String(err));
+          }
         }
         if (glyphs > 0) {
           ctx.report.approximated(
@@ -173,6 +287,24 @@ export const fontsStage: PipelineStage = {
         }
       }
     }
+    // Vanilla font sheet overrides that no provider referenced were silently
+    // dropped before (R3 LG-05): report them honestly.
+    for (const path of ctx.java.list({ prefix: "assets/", suffix: ".png" })) {
+      if (!/\/textures\/font\/[^/]+\.png$/i.test(path)) continue;
+      if (consumedFontTextures.has(path)) continue;
+      ctx.report.skipped(
+        "fonts",
+        path,
+        "vanilla font texture override without a pack font JSON provider — no Bedrock glyph-sheet mapping",
+      );
+    }
+    if (placementCapHit) {
+      ctx.report.approximated(
+        "fonts",
+        "glyph placements",
+        `glyph count reached the ${0x10000} placement limit — remaining glyphs were dropped`,
+      );
+    }
     if (placements.length === 0) return;
 
     // Pass 2: per page, size the cell to the largest glyph and draw natively.
@@ -183,6 +315,8 @@ export const fontsStage: PipelineStage = {
       byPage.set(p.page, list);
     }
 
+    let emittedPages = 0;
+    let skippedPages = 0;
     for (const [page, all] of byPage) {
       const hexPage = page.toString(16).toUpperCase().padStart(2, "0");
       if (RESERVED_PAGES.has(page)) {
@@ -193,6 +327,13 @@ export const fontsStage: PipelineStage = {
         );
         continue;
       }
+      // Each sheet is up to 2048²; a font that defines glyphs across all 255
+      // PUA pages would otherwise emit hundreds of them (R2-19).
+      if (emittedPages >= MAX_FONT_PAGES) {
+        skippedPages++;
+        continue;
+      }
+      emittedPages++;
 
       // Everything below is in Java line units (the same units as `height` and
       // `ascent`), converted to cell pixels once via `perUnit`. Source
@@ -238,6 +379,13 @@ export const fontsStage: PipelineStage = {
         );
       }
       ctx.bedrock.write(`font/glyph_${hexPage}.png`, encodePng(sheet));
+    }
+    if (skippedPages > 0) {
+      ctx.report.approximated(
+        "fonts",
+        "glyph pages",
+        `${skippedPages} glyph page(s) skipped — per-pack limit of ${MAX_FONT_PAGES} sheets reached`,
+      );
     }
   },
 };

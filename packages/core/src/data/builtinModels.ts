@@ -1,4 +1,4 @@
-import type { JavaModel } from "../java/model.js";
+import type { JavaElement, JavaModel } from "../java/model.js";
 
 /**
  * Built-in vanilla model parents. Packs reference these without shipping them,
@@ -168,6 +168,206 @@ export const BUILTIN_MODELS: Record<string, JavaModel> = {
   "minecraft:item/carrot_on_a_stick": { parent: "minecraft:item/handheld_rod" },
   "minecraft:item/warped_fungus_on_a_stick": { parent: "minecraft:item/handheld_rod" },
 };
+
+/**
+ * Additional vanilla block-model parents (R3 LG-02). Every entry mirrors the
+ * texture variables and element shapes packs rely on when they parent to a
+ * vanilla template without shipping it. Geometry is kept compact and exact for
+ * the cube family; multi-box shapes (stairs, fences, doors, walls) use the same
+ * box decomposition vanilla publishes, so UVs default per face.
+ */
+function faceSet(texture: string, cull = false): JavaElement["faces"] {
+  const faces: NonNullable<JavaElement["faces"]> = {};
+  for (const face of ["down", "up", "north", "south", "east", "west"] as const) {
+    faces[face] = cull ? { texture, cullface: face } : { texture };
+  }
+  return faces;
+}
+
+function box(
+  from: [number, number, number],
+  to: [number, number, number],
+  faces: JavaElement["faces"],
+): JavaElement {
+  return { from, to, faces };
+}
+
+const BLOCK_TEMPLATES: Record<string, JavaModel> = {
+  "minecraft:block/cube_top": {
+    parent: "minecraft:block/cube",
+    textures: { particle: "#top", down: "#side", up: "#top", north: "#side", east: "#side", south: "#side", west: "#side" },
+  },
+  "minecraft:block/cube_column_horizontal": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#side", down: "#side", up: "#side", north: "#end", south: "#end", east: "#side", west: "#side" },
+    elements: [box([0, 0, 0], [16, 16, 16], {
+      down: { texture: "#side", cullface: "down" }, up: { texture: "#side", cullface: "up" },
+      north: { texture: "#end", cullface: "north" }, south: { texture: "#end", cullface: "south" },
+      east: { texture: "#side", cullface: "east" }, west: { texture: "#side", cullface: "west" },
+    })],
+  },
+  "minecraft:block/cube_directional": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#side", down: "#top", up: "#top", north: "#front", south: "#side", east: "#side", west: "#side" },
+    elements: [box([0, 0, 0], [16, 16, 16], {
+      down: { texture: "#top", cullface: "down" }, up: { texture: "#top", cullface: "up" },
+      north: { texture: "#front", cullface: "north" }, south: { texture: "#side", cullface: "south" },
+      east: { texture: "#side", cullface: "east" }, west: { texture: "#side", cullface: "west" },
+    })],
+  },
+  "minecraft:block/leaves": {
+    parent: "minecraft:block/cube_all",
+    textures: { all: "#all", particle: "#all" },
+  },
+  "minecraft:block/cube_mirrored": {
+    parent: "minecraft:block/cube",
+    textures: { down: "#down", up: "#up", north: "#north", south: "#south", east: "#east", west: "#west", particle: "#particle" },
+  },
+  "minecraft:block/cube_mirrored_all": {
+    parent: "minecraft:block/cube_all",
+    textures: { all: "#all" },
+  },
+  "minecraft:block/carpet": {
+    parent: "minecraft:block/block",
+    textures: { wool: "#wool", particle: "#wool" },
+    elements: [box([0, 0, 0], [16, 1, 16], faceSet("#wool"))],
+  },
+  "minecraft:block/slab": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#side", bottom: "#bottom", top: "#top", side: "#side" },
+    elements: [box([0, 0, 0], [16, 8, 16], {
+      down: { texture: "#bottom", cullface: "down" }, up: { texture: "#top" },
+      north: { texture: "#side", cullface: "north" }, south: { texture: "#side", cullface: "south" },
+      east: { texture: "#side", cullface: "east" }, west: { texture: "#side", cullface: "west" },
+    })],
+  },
+  "minecraft:block/slab_top": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#side", bottom: "#bottom", top: "#top", side: "#side" },
+    elements: [box([0, 8, 0], [16, 16, 16], {
+      down: { texture: "#bottom" }, up: { texture: "#top", cullface: "up" },
+      north: { texture: "#side", cullface: "north" }, south: { texture: "#side", cullface: "south" },
+      east: { texture: "#side", cullface: "east" }, west: { texture: "#side", cullface: "west" },
+    })],
+  },
+  "minecraft:block/stairs": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#side", bottom: "#bottom", top: "#top", side: "#side" },
+    elements: [
+      box([0, 0, 0], [16, 8, 16], {
+        down: { texture: "#bottom", cullface: "down" }, up: { texture: "#top" },
+        north: { texture: "#side", cullface: "north" }, south: { texture: "#side", cullface: "south" },
+        east: { texture: "#side", cullface: "east" }, west: { texture: "#side", cullface: "west" },
+      }),
+      box([0, 8, 0], [16, 16, 8], {
+        down: { texture: "#bottom" }, up: { texture: "#top", cullface: "up" },
+        north: { texture: "#side", cullface: "north" }, south: { texture: "#side", cullface: "south" },
+        east: { texture: "#side", cullface: "east" }, west: { texture: "#side", cullface: "west" },
+      }),
+    ],
+  },
+  "minecraft:block/fence_post": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([6, 0, 6], [10, 16, 10], faceSet("#texture"))],
+  },
+  "minecraft:block/fence_side": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [
+      box([6, 0, 6], [10, 16, 10], faceSet("#texture")),
+      box([7, 12, 0], [9, 15, 9], faceSet("#texture")),
+    ],
+  },
+  "minecraft:block/fence_inventory": {
+    parent: "minecraft:block/fence_post",
+    textures: { texture: "#texture" },
+  },
+  "minecraft:block/wall_post": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#wall", wall: "#wall" },
+    elements: [box([4, 0, 4], [12, 16, 12], faceSet("#wall"))],
+  },
+  "minecraft:block/wall_side": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#wall", wall: "#wall" },
+    elements: [
+      box([4, 0, 4], [12, 16, 12], faceSet("#wall")),
+      box([5, 0, 0], [11, 14, 8], faceSet("#wall")),
+    ],
+  },
+  "minecraft:block/wall_side_tall": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#wall", wall: "#wall" },
+    elements: [
+      box([4, 0, 4], [12, 16, 12], faceSet("#wall")),
+      box([5, 0, 0], [11, 16, 8], faceSet("#wall")),
+    ],
+  },
+  "minecraft:block/trapdoor_bottom": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([0, 0, 0], [16, 3, 16], faceSet("#texture"))],
+  },
+  "minecraft:block/trapdoor_top": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([0, 13, 0], [16, 16, 16], faceSet("#texture"))],
+  },
+  "minecraft:block/trapdoor_open": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([0, 0, 0], [16, 16, 3], faceSet("#texture"))],
+  },
+  "minecraft:block/door_bottom_left": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#bottom", bottom: "#bottom", top: "#top", side: "#side" },
+    elements: [box([0, 0, 7], [16, 16, 9], faceSet("#bottom"))],
+  },
+  "minecraft:block/door_bottom_right": {
+    parent: "minecraft:block/door_bottom_left",
+    textures: { bottom: "#bottom", top: "#top", side: "#side" },
+  },
+  "minecraft:block/door_top_left": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#top", bottom: "#bottom", top: "#top", side: "#side" },
+    elements: [box([0, 0, 7], [16, 16, 9], faceSet("#top"))],
+  },
+  "minecraft:block/door_top_right": {
+    parent: "minecraft:block/door_top_left",
+    textures: { bottom: "#bottom", top: "#top", side: "#side" },
+  },
+  "minecraft:block/crop": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#crop", crop: "#crop" },
+    elements: [
+      box([0, 0, 0], [16, 16, 0.5], { north: { texture: "#crop" }, south: { texture: "#crop" } }),
+      box([0, 0, 0], [0.5, 16, 16], { east: { texture: "#crop" }, west: { texture: "#crop" } }),
+    ],
+  },
+  "minecraft:block/rail": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#rail", rail: "#rail" },
+    elements: [box([0, 0, 0], [16, 1, 16], { up: { texture: "#rail" } })],
+  },
+  "minecraft:block/button": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([5, 6, 5], [11, 10, 11], faceSet("#texture"))],
+  },
+  "minecraft:block/pressure_plate_up": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([1, 0, 1], [15, 1, 15], faceSet("#texture"))],
+  },
+  "minecraft:block/pressure_plate_down": {
+    parent: "minecraft:block/block",
+    textures: { particle: "#texture", texture: "#texture" },
+    elements: [box([1, 0, 1], [15, 0.5, 15], faceSet("#texture"))],
+  },
+};
+
+Object.assign(BUILTIN_MODELS, BLOCK_TEMPLATES);
 
 export function lookupBuiltinModel(id: string): JavaModel | undefined {
   const normalized = id.includes(":") ? id : `minecraft:${id}`;

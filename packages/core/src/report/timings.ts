@@ -60,28 +60,33 @@ export function beginTimings(timings: Timings): void {
   active = timings;
 }
 
-export function finishTimings(): void {
-  active = undefined;
+export function finishTimings(owner?: Timings): void {
+  if (owner === undefined || active === owner) active = undefined;
 }
 
 /** Time a synchronous hot op into the active sink (no-op when instrumentation is off). */
 export function timeOp<T>(category: string, fn: () => T): T {
-  if (active === undefined) return fn();
+  const sink = active;
+  if (sink === undefined) return fn();
   const start = now();
   try {
     return fn();
   } finally {
-    active.record(category, now() - start);
+    sink.record(category, now() - start);
   }
 }
 
 /** Time an async hot op into the active sink. */
 export async function timeOpAsync<T>(category: string, fn: () => Promise<T>): Promise<T> {
-  if (active === undefined) return fn();
+  // Capture the sink before awaiting: another conversion can finish in the
+  // meantime and clear the module global, and re-reading it in `finally`
+  // turned a successful encode into a TypeError after the await.
+  const sink = active;
+  if (sink === undefined) return fn();
   const start = now();
   try {
     return await fn();
   } finally {
-    active.record(category, now() - start);
+    sink.record(category, now() - start);
   }
 }

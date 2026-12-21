@@ -1,9 +1,10 @@
 import type { ConversionContext, GeyserItemDefinition, PipelineStage } from "../context.js";
 import { ARMOR_SLOTS, buildArmorAttachable, buildElytraAttachable, type ArmorPiece } from "../../bedrock/armor.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
-import { safeName } from "./itemsStage.js";
+import { safeName } from "../../naming/packNaming.js";
 import { alphaBleed, cloneImage, decodeCached, encodePng, firstFrame } from "../../image/png.js";
-import { fitFilePath, fitPathName } from "../../util/packPath.js";
+import { fitFilePath } from "../../util/packPath.js";
+import { uniqueGeneratedName } from "../../util/generatedName.js";
 
 /**
  * Path budget for an armor set name (see {@link fitPathName}): the layer
@@ -14,10 +15,12 @@ import { fitFilePath, fitPathName } from "../../util/packPath.js";
 const ARMOR_TEXTURE_RESERVED = "textures/geyser_custom/armor/_layer1.png".length;
 
 interface EquipmentAsset {
+  dyeable?: unknown;
   layers?: {
     humanoid?: { texture: string }[];
     humanoid_leggings?: { texture: string }[];
     wings?: { texture: string }[];
+    [kind: string]: unknown;
   };
 }
 
@@ -57,9 +60,29 @@ export const armorStage: PipelineStage = {
         if (ns === "minecraft" && VANILLA_MATERIALS.has(name)) continue;
         const asset = ctx.java.readJson<EquipmentAsset>(path);
         if (asset?.layers === undefined) continue;
+        // Multi-layer / extra equipment kinds were silently dropped (R3 LG-09).
+        const droppedLayers = [
+          ["humanoid", asset.layers.humanoid],
+          ["humanoid_leggings", asset.layers.humanoid_leggings],
+          ["wings", asset.layers.wings],
+        ].reduce((n, [, list]) => n + (Array.isArray(list) ? Math.max(0, list.length - 1) : 0), 0);
+        const otherKinds = Object.keys(asset.layers).filter(
+          (k) => k !== "humanoid" && k !== "humanoid_leggings" && k !== "wings",
+        );
+        if (droppedLayers > 0 || otherKinds.length > 0 || asset.dyeable !== undefined) {
+          const parts: string[] = [];
+          if (droppedLayers > 0) parts.push(`${droppedLayers} extra layer texture(s) beyond the first per slot`);
+          if (otherKinds.length > 0) parts.push(`unsupported equipment kind(s): ${otherKinds.join(", ")}`);
+          if (asset.dyeable !== undefined) parts.push("dyeable color mask");
+          ctx.report.approximated(
+            "armor",
+            path,
+            `${parts.join("; ")} not converted (Bedrock armor layers are static single-texture per slot)`,
+          );
+        }
         const set: ArmorSet = {
           id: `${ns}:${name}`,
-          name: fitPathName(safeName(`${ns}_${name}`), ARMOR_TEXTURE_RESERVED),
+          name: uniqueGeneratedName(ctx.generatedNames, "armor", `${ns}_${name}`, ARMOR_TEXTURE_RESERVED),
           origin: path,
         };
         const tex = (id: string | undefined, kind: string): string | undefined => {
@@ -87,7 +110,7 @@ export const armorStage: PipelineStage = {
           sets.get(id) ??
           {
             id,
-            name: fitPathName(safeName(`${ns}_${material}`), ARMOR_TEXTURE_RESERVED),
+            name: uniqueGeneratedName(ctx.generatedNames, "armor", `${ns}_${material}`, ARMOR_TEXTURE_RESERVED),
             origin: path,
           };
         if (layer === "1") set.layer1 ??= path;
@@ -96,12 +119,23 @@ export const armorStage: PipelineStage = {
       }
     }
 
+    // Most specific material wins when one definition matches several sets
+    // (a `ruby_gem_helmet` matching both `ruby` and `ruby_gem`): process sets
+    // by descending material length and let the first set claim each
+    // definition (R2-32).
+    const specificity = (set: ArmorSet): number => {
+      const loc = parseResourceLocation(set.id);
+      return loc.path.length * 2 + (loc.namespace !== "minecraft" ? 1 : 0);
+    };
+    const orderedSets = [...sets.values()].sort((a, b) => specificity(b) - specificity(a));
+    const claimedPieces = new Set<GeyserItemDefinition>();
+    const claimedWings = new Set<GeyserItemDefinition>();
     let done = 0;
-    for (const set of sets.values()) {
+    for (const set of orderedSets) {
       done++;
-      ctx.progress("armor", done, sets.size);
+      ctx.progress("armor", done, orderedSets.length);
       try {
-        convertArmorSet(ctx, set);
+        convertArmorSet(ctx, set, claimedPieces, claimedWings);
       } catch (err) {
         ctx.report.error("armor", set.origin, err instanceof Error ? err.message : String(err));
       }
@@ -116,7 +150,12 @@ const VANILLA_MATERIALS = new Set([
 
 const PIECES: ArmorPiece[] = ["helmet", "chestplate", "leggings", "boots"];
 
-function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
+function convertArmorSet(
+  ctx: ConversionContext,
+  set: ArmorSet,
+  claimedPieces: Set<GeyserItemDefinition>,
+  claimedWings: Set<GeyserItemDefinition>,
+): void {
   // Copy layer textures.
   const outputs: string[] = [];
   const texturePaths: Partial<Record<"layer1" | "layer2" | "wings", string>> = {};
@@ -131,6 +170,7 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
     let img = image;
     if (img.height > img.width && ctx.java.has(src + ".mcmeta")) {
       img = firstFrame(img);
+      ctx.report.approximated("armor", set.origin, `${key} texture is animated — cropped to its first frame (Bedrock armor layers are static)`);
     } else {
       img = cloneImage(img);
     }
@@ -153,13 +193,13 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
 
     // 1. Deterministic: plugin-config equippable hints (asset_id + slot) —
     //    survives obfuscated/renamed packs.
-    let matches = findDefinitions(ctx, (name) => {
+    let matches = findDefinitions(ctx, claimedPieces, (name) => {
       const hint = ctx.options.equippableHints[name];
       return hint !== undefined && hint.asset === material && hint.slot === slot;
     });
     // 2. Heuristic: identifier name / model textures / set namespace tokens.
     if (matches.length === 0) {
-      matches = findDefinitions(ctx, (name, textures) => {
+      matches = findDefinitions(ctx, claimedPieces, (name, textures) => {
         const materialHit =
           name.includes(material) ||
           textures.some((t) => t.includes(material)) ||
@@ -170,7 +210,11 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
     }
     if (matches.length === 0) {
       // Emit a standalone attachable so server-side item APIs can still use it.
-      const identifier = `geyser_custom:${set.name}_${piece}`;
+      // Reserve its identifier so a later item/bow/armor pass cannot claim it (R3 stages F3-09).
+      const baseIdentifier = `geyser_custom:${set.name}_${piece}`;
+      let identifier = baseIdentifier;
+      for (let i = 2; ctx.usedBedrockIdentifiers.has(identifier); i++) identifier = `${baseIdentifier}_${i}`;
+      ctx.usedBedrockIdentifiers.add(identifier);
       ctx.bedrock.writeJson(
         fitFilePath("attachables/geyser_custom/armor/", `${set.name}_${piece}`, ".json"),
         buildArmorAttachable({ identifier, piece, texture }),
@@ -183,6 +227,8 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
       continue;
     }
     for (const def of matches) {
+      if (claimedPieces.has(def)) continue;
+      claimedPieces.add(def);
       ctx.bedrock.writeJson(
         fitFilePath("attachables/geyser_custom/armor/", safeName(def.bedrock_identifier!), ".json"),
         buildArmorAttachable({ identifier: def.bedrock_identifier!, piece, texture }),
@@ -195,12 +241,12 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
   }
 
   if (texturePaths.wings !== undefined) {
-    let matches = findDefinitions(ctx, (name) => {
+    let matches = findDefinitions(ctx, claimedWings, (name) => {
       const hint = ctx.options.equippableHints[name];
       return hint !== undefined && hint.asset === material && hint.slot === "chest";
     });
     if (matches.length === 0) {
-      matches = findDefinitions(ctx, (name, textures) => {
+      matches = findDefinitions(ctx, claimedWings, (name, textures) => {
         const materialHit =
           name.includes(material) ||
           textures.some((t) => t.includes(material)) ||
@@ -220,6 +266,8 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
       ctx.report.approximated("armor", set.origin, `no item mapping matched ${material} elytra — standalone attachable emitted`);
     }
     for (const def of matches) {
+      if (claimedWings.has(def)) continue;
+      claimedWings.add(def);
       ctx.bedrock.writeJson(
         fitFilePath("attachables/geyser_custom/armor/", safeName(def.bedrock_identifier!), ".json"),
         buildElytraAttachable({ identifier: def.bedrock_identifier!, texture: texturePaths.wings }),
@@ -242,11 +290,13 @@ function convertArmorSet(ctx: ConversionContext, set: ArmorSet): void {
 
 function findDefinitions(
   ctx: ConversionContext,
+  claimed: Set<GeyserItemDefinition>,
   match: (identifierName: string, textureIds: string[]) => boolean,
 ): GeyserItemDefinition[] {
   const out: GeyserItemDefinition[] = [];
   for (const defs of Object.values(ctx.geyserMappings.items)) {
     for (const def of defs) {
+      if (claimed.has(def)) continue;
       const id = def.bedrock_identifier;
       if (id === undefined) continue;
       const name = id.toLowerCase().replace(/^geyser_custom:/, "");

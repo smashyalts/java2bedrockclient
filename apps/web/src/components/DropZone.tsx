@@ -216,7 +216,7 @@ const miniButton: React.CSSProperties = {
   background: "var(--panel)",
   border: "1px solid var(--border)",
   borderRadius: 6,
-  color: "var(--fg)",
+  color: "var(--text)",
   cursor: "pointer",
   fontSize: 12,
   lineHeight: 1,

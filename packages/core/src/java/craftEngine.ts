@@ -153,7 +153,7 @@ function registerItem(
   state.aliasesByKey.set(key, aliases);
 
   const cmd = item["custom_model_data"];
-  if (typeof cmd === "number" && base !== undefined) hints.cmdKeys[`${base}|${cmd}`] = key;
+  if (typeof cmd === "number" && Number.isFinite(cmd) && base !== undefined) hints.cmdKeys[`${base}|${cmd}`] = key;
 
   registerFurnitureBehavior(key, item, state);
   return true;

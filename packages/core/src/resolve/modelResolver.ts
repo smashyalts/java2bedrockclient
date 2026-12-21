@@ -65,6 +65,15 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   let current: string | undefined = id;
   for (let depth = 0; current !== undefined && depth < 32; depth++) {
     let model = loadModel(pack, current);
+    // Malformed model shapes: JSON `null`, arrays/primitives, or a non-string
+    // `parent` used to throw inside resolution (R3-F06). Treat them as absent
+    // or as a terminal model instead of aborting the caller.
+    if (model !== undefined && (model === null || typeof model !== "object" || Array.isArray(model))) {
+      model = undefined;
+    }
+    if (model !== undefined && model.parent !== undefined && typeof model.parent !== "string") {
+      model = { ...model, parent: undefined };
+    }
     if (model === undefined) {
       // Terminal sprite/entity markers stay terminal; other vanilla parents
       // (block/cube_all, block/cross, …) resolve against the built-in library.
@@ -92,10 +101,17 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   }
   if (models.length === 0) return undefined;
 
-  // Merge textures child-first (child entries win).
-  const textures: Record<string, string> = {};
+  // Merge textures child-first (child entries win). Null prototype and own
+  // data properties so a texture literally named "__proto__" survives and
+  // lookups never fall through to Object.prototype.
+  const textures: Record<string, string> = Object.create(null) as Record<string, string>;
   for (let i = models.length - 1; i >= 0; i--) {
-    Object.assign(textures, models[i]!.textures ?? {});
+    const layer = models[i]!.textures as unknown;
+    if (layer === null || layer === undefined || typeof layer !== "object" || Array.isArray(layer)) continue;
+    for (const [key, value] of Object.entries(layer as Record<string, unknown>)) {
+      if (typeof value !== "string") continue;
+      Object.defineProperty(textures, key, { value, enumerable: true, writable: true, configurable: true });
+    }
   }
   resolveTextureRefs(textures);
 
@@ -104,17 +120,23 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
   let elements: JavaElement[] | undefined;
   let textureSize: [number, number] | undefined;
   for (const model of models) {
-    if (model.elements !== undefined) {
+    if (Array.isArray(model.elements) && model.elements.length > 0) {
       elements = model.elements;
-      textureSize = model.texture_size;
+      textureSize = Array.isArray(model.texture_size) ? model.texture_size : undefined;
       break;
     }
   }
 
-  // Display: merge, child wins per context.
+  // Display: merge, child wins per context. defineProperty keeps a JSON
+  // "__proto__" key as an own data property instead of invoking the setter
+  // and silently dropping it (R2-25).
   const display: ResolvedModel["display"] = {};
   for (let i = models.length - 1; i >= 0; i--) {
-    Object.assign(display, models[i]!.display ?? {});
+    const source = models[i]!.display;
+    if (source === null || typeof source !== "object") continue;
+    for (const [k, v] of Object.entries(source)) {
+      Object.defineProperty(display, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
   }
 
   let kind: ModelKind = "unknown";
@@ -143,17 +165,58 @@ export function resolveTextureRef(textures: Record<string, string>, ref: string)
     const key = value.slice(1);
     if (seen.has(key)) return undefined;
     seen.add(key);
-    const next = textures[key];
+    // Own keys only: a ref to "#constructor"/"#toString" must not resolve to an
+    // Object.prototype function (which then crashes callers expecting a string).
+    const next = Object.hasOwn(textures, key) ? textures[key] : undefined;
     if (next === undefined) return undefined;
     value = next;
   }
   return value;
 }
 
-/** Resolve "#name" indirections inside a texture map, in place. */
+/**
+ * Resolve "#name" indirections inside a texture map, in place. Memoised with
+ * path compression AND iterative: a 20k-link "#" chain threw RangeError from
+ * recursion and lost the whole geometry/items stage (R2-26).
+ */
 function resolveTextureRefs(textures: Record<string, string>): void {
+  const memo = new Map<string, string | undefined>();
+  const resolveKey = (key: string): string | undefined => {
+    if (memo.has(key)) return memo.get(key);
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let cur = key;
+    let result: string | undefined;
+    for (;;) {
+      if (memo.has(cur)) {
+        result = memo.get(cur);
+        break;
+      }
+      if (seen.has(cur)) {
+        result = undefined; // cycle
+        break;
+      }
+      const raw = Object.hasOwn(textures, cur) ? textures[cur] : undefined;
+      if (raw === undefined) {
+        memo.set(cur, undefined);
+        result = undefined;
+        break;
+      }
+      if (!raw.startsWith("#")) {
+        memo.set(cur, raw);
+        result = raw;
+        break;
+      }
+      seen.add(cur);
+      chain.push(cur);
+      cur = raw.slice(1);
+    }
+    for (const link of chain) memo.set(link, result);
+    memo.set(key, result);
+    return result;
+  };
   for (const key of Object.keys(textures)) {
-    const resolved = resolveTextureRef(textures, textures[key]!);
+    const resolved = resolveKey(key);
     if (resolved !== undefined) textures[key] = resolved;
   }
 }

@@ -15,18 +15,22 @@ Everything runs client-side (Web Worker) — files never leave your PC. Static-h
 | Feature | Status |
 | --- | --- |
 | Vanilla texture retextures (blocks/items/entity/armor/environment) | ✅ rename table + parity-name passthrough |
+| Custom blocks (vanilla mechanic blockstates — `variants` and `multipart`) | ✅ Geyser block mappings v1 for the supported host blocks (`note_block`, `tripwire`, mushroom blocks, `cave_vines`, `chorus_plant`, `sugar_cane`); other hosts reported skipped |
+| Furniture / display-entity items (Oraxen/Nexo/ItemsAdder configs) | ✅ GeyserDisplayEntity mappings + config YAML |
+| ModelEngine / MythicMobs `.bbmodel` blueprints | ✅ `modelengine_input.zip` for the GeyserModelEngine extension |
 | Legacy custom items (`custom_model_data` overrides, 1.14+) | ✅ v2 `legacy` mappings |
 | Modern item definitions (`assets/<ns>/items/*.json`, 1.21.4+) | ✅ v2 `definition` mappings incl. condition/range_dispatch/select predicates |
 | 2D sprites (generated/handheld, multi-layer) | ✅ composited icons + `item_texture.json` |
 | 3D models | ✅ geometry + texture atlas + attachable + display-transform animations |
-| Custom armor (modern `equipment/` assets + legacy layer textures) | ✅ armor attachables on vanilla armor geometry, equippable components |
+| Custom armor (modern `equipment/` assets + legacy layer textures) | ✅ first layer per humanoid/leggings/wings slot; extra layers, dyeable masks and non-humanoid kinds reported approximated |
 | Elytra wings layers | ✅ elytra attachable |
-| Animated textures (`.png.mcmeta` flipbooks) | ✅ blocks via `flipbook_textures.json`; item icons cropped to first frame (Bedrock limit) |
-| Custom sounds (`sounds.json` + ogg) | ✅ `sound_definitions.json` |
-| Languages | ✅ `texts/*.lang` |
-| Bitmap fonts (PUA glyphs) | ✅ `font/glyph_XX.png` sheets |
+| Animated textures (`.png.mcmeta` flipbooks) | ✅ block textures via `flipbook_textures.json` (custom blocks keep their full strip); item icons, armor and bow textures cropped to first frame (Bedrock limit, reported approximated) |
+| Custom sounds (`sounds.json` + ogg) | ✅ `sound_definitions.json` (`weight` carried; `subtitle`, `replace`, `type:event`, `voice`→`ui` remap reported approximated) |
+| Languages | ✅ `texts/*.lang`; Java vanilla keys are also written under their verified Bedrock key (`item.*.name`, `tile.*.name`) |
+| Bitmap fonts (PUA glyphs) | ✅ `font/glyph_XX.png` sheets; vanilla font-sheet overrides without a provider and non-BMP glyphs reported skipped/approximated |
 | Paintings | ✅ stitched `kz.png` atlas |
-| Core shaders, custom GUI, TTF fonts, `builtin/entity` items | ❌ reported as skipped (no Bedrock equivalent) |
+| Core shaders, OptiFine/CTM (`.properties`), custom GUI, TTF fonts, `builtin/entity` items | ❌ reported as skipped (no Bedrock equivalent) |
+| Vanilla `textures/particle/*` retextures | ❌ reported as skipped — Bedrock's particles.png uses a different atlas layout; shipping a correct partial atlas would require embedding Mojang's base atlas, so this stays unsupported rather than approximated |
 
 ## Usage
 
@@ -37,7 +41,7 @@ pnpm test       # core conversion tests
 pnpm build      # production build (apps/web/dist — deployable to any static host)
 ```
 
-Server setup: drop the `.mcpack` into Geyser's `packs/` folder and `geyser_mappings.json` into `custom_mappings/`, then restart.
+Server setup: drop the `.mcpack` into Geyser's `packs/` folder and `geyser_mappings.json` (plus `geyser_blocks.json` if present) into `custom_mappings/`, then restart. Furniture also needs the GeyserDisplayEntity extension: its jar in `extensions/`, the generated `geyserdisplayentity_config.yml` as `extensions/geyserdisplayentity/config.yml`, and `geyser_displayentity_mappings.yml` in `extensions/geyserdisplayentity/Mappings/`. The UI's setup guide and the Onboarding card show all of these paths.
 
 ## HTTP API (self-hosted, no GUI)
 
@@ -60,7 +64,11 @@ curl -X POST "http://localhost:3000/convert?packName=mypack" \
   -o mypack_bedrock.zip
 ```
 
-Response is a zip containing `<packName>.mcpack`, `geyser_mappings.json`, `geyser_blocks.json`, and `report.json`. Query params: `packName`, `attachableMaterial`, `modernBaseItem`, `maxAnimationFrames`. Env: `PORT`, `MAX_UPLOAD_BYTES`. Note: the hosted GitHub Pages site is browser-only — the API must be run on your own machine/server.
+Response is a zip containing `<packName>.mcpack` and `report.json`, plus whichever of `geyser_mappings.json`, `geyser_blocks.json`, `geyser_displayentity_mappings.yml`, `geyserdisplayentity_config.yml`, `modelengine_input.zip` the conversion produced. Query params: `packName`, `attachableMaterial`, `modernBaseItem`, `maxAnimationFrames` (integer 0–2000), `optimizePack`, `maxCompression`, `animate2dHeldItems`. Note: the hosted GitHub Pages site is browser-only — the API must be run on your own machine/server.
+
+**Isolation, queue and limits:** conversions run in a bounded pool of long-lived child processes (`CONVERT_CONCURRENCY`, default 1) so work never blocks the API event loop and idle workers are reused; excess jobs queue up to `CONVERT_QUEUE_MAX` (default 8 → `503`), each job has a wall-clock timeout (`CONVERT_TIMEOUT_MS`, default 180000 → `504` and the child is killed), a per-worker V8 heap cap (`CONVERT_MEMORY_MB`, default 1536; this caps V8 old-space, not raw ArrayBuffer RSS) and upload/buffer byte accounting (`CONVERT_MAX_INFLIGHT_BYTES`, default 2 GiB across buffered uploads plus queued/running jobs). Env: `PORT`, `HOST` (default `127.0.0.1`), `PUBLIC_HOST` (comma-separated extra hostnames allowed in the `Host` header when binding `0.0.0.0`), `MAX_UPLOAD_BYTES` (default 512 MB, total across all multipart parts), `CORS_ORIGIN` (unset = no CORS headers; set to one exact origin to allow browser tools). Requests whose `Host` is not loopback (or `HOST`/`PUBLIC_HOST`) are rejected with `403`; a POST carrying an `Origin` other than `CORS_ORIGIN` is rejected with `403`; `/convert` accepts only `application/zip` (also `application/x-zip-compressed`, `application/octet-stream`) or `multipart/form-data` (`415` otherwise). Multipart accepts exactly one `pack` plus up to 16 `config` zips (a duplicate `pack` part is rejected); oversized bodies return `413`. Hosted GitHub Pages cannot reach the API — run it locally.
+
+**Resource limits enforced in the converter (browser and API):** archive members must be clean relative paths (`..`, absolute/drive paths, Windows-unsafe names, trailing dots/spaces and control characters are rejected and reported as `ingest` errors); decompression is bounded (128 MB per zip entry, 512 MB per archive — shared across all plugin config zips — 200k entries, 256 MB for `.tar.gz`, 16 MB per embedded `.bbmodel` texture, 256 textures and 64 MB per model, 16k ModelEngine output files); PNGs are capped at 16384 px per side / 32 Mpx with the first chunk required to be IHDR, IDAT streams validated (zlib only, bounded to the scanline size) and compressed ancillary chunks (iCCP/zTXt/iTXt) bound-inflated to 4 MB before decoding; decoded textures are cached within a 64 Mpx LRU budget; generated atlases are capped at 4096×4096 and downscale (with an `approximated` report note) when a model's textures exceed it; the browser accepts up to 16 config zips of ≤ 256 MB each with a 512 MB aggregate cap. Output zip writing stores already-compressed entries (OGG/ZIP/JPEG, tiny files). The web UI optimizes every PNG with oxipng (level 2 by default; 4–6 with maxCompression) and compresses the zip with `libdeflate-wasm` (level 6 default; 12 with maxCompression); the API/CLI fall back to fflate/pako unless a pool/deflater is injected. See `docs/benchmarks.md` for measured results.
 
 ## Repo layout
 
@@ -91,6 +99,17 @@ This converter stands on the shoulders of the projects and documentation below. 
 ## License
 
 [GPL-3.0](LICENSE). Free software: use, study, share, improve — derivatives stay free.
+
+## Limitations
+
+- **Shaders / OptiFine / CTM:** core shaders, OptiFine/CTM `.properties`, emissive/ sky overrides have no Bedrock resource-pack equivalent; they are reported skipped, not converted.
+- **Block tints:** Java `tintindex` faces render untinted on Bedrock (no biome/team color context in block geometry); occurrences are reported approximated. Fixed plugin color hints still tint 2D icons.
+- **Blockstate fidelity:** only the supported mechanic host blocks are mapped; weighted/random variant arrays use the first variant and `uvlock` is ignored (both reported approximated); multipart states matching several parts render only the first matching pack model; non-mechanic host blockstates are reported skipped. Custom block models parented to vanilla templates outside the built-in library are still skipped with a skip entry.
+- **Animation:** Bedrock item icons, armor layers and bow textures cannot flipbook-animate, so they are cropped to the first frame (reported approximated). 3D item timelines are bounded (2000 slots) and subsampled timelines are reported approximated.
+- **Equipment:** only the first `humanoid`, `humanoid_leggings` and `wings` layer is converted; extra layers, `dyeable` masks and non-humanoid equipment kinds are reported approximated.
+- **Fonts:** non-BMP code points and duplicate glyph definitions are reported approximated; vanilla font-sheet overrides without a pack font JSON provider are reported skipped.
+- **Losslessness scope:** `verifyLosslessPacks` compares optimizer-on vs optimizer-off conversions of the same input at a fixed build time (pixels, JSON values with texture references resolved, bytes, removals); it is not a Java-vs-Bedrock feature-equivalence proof. Optimizer-only dead-file/duplicate sweeps are the only removals allowed, and entries the archive reader could not extract fail verification.
+- **Browser memory:** conversion runs in a Web Worker; large packs are limited by browser/worker memory rather than a fixed per-conversion cap, and the API's V8 heap cap does not bound raw `ArrayBuffer` RSS.
 
 ## Notes
 

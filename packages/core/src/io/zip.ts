@@ -2,7 +2,7 @@ import { deflateSync } from "fflate";
 import { deflateRaw as pakoDeflateRaw } from "pako";
 import { crc32 } from "../util/crc32.js";
 import { VirtualFs } from "./vfs.js";
-import { readZipResilient } from "./zipReader.js";
+import { readZipResilient, type ByteBudget } from "./zipReader.js";
 import { isGzip, readTarGzDetailed } from "./tar.js";
 
 export interface ReadZipResult {
@@ -17,9 +17,9 @@ export interface ReadZipResult {
  * tolerates deliberately corrupted archives ("pack protection"); unreadable
  * entries are reported, not fatal.
  */
-export function readZipDetailed(bytes: Uint8Array): ReadZipResult {
-  if (isGzip(bytes)) return readTarGzDetailed(bytes);
-  const result = readZipResilient(bytes);
+export function readZipDetailed(bytes: Uint8Array, budget?: ByteBudget): ReadZipResult {
+  if (isGzip(bytes)) return readTarGzDetailed(bytes, budget);
+  const result = readZipResilient(bytes, budget);
   const vfs = new VirtualFs();
   for (const entry of result.entries) {
     vfs.write(entry.name, entry.data);
@@ -36,12 +36,35 @@ export interface WriteZipOptions {
   /** Entry mtime, Unix seconds (default now). Clamped to the DOS epoch, 1980. */
   mtime?: number;
   /**
-   * Also try pako's deflate (a port of zlib) on every entry and keep whichever
-   * of the two is smaller. Measured on real packs it beats fflate by 2-5% on
-   * JSON and lang files, for about 2-3x the zip time — the max-compression
-   * trade.
+   * Optional raw-DEFLATE implementation (e.g. libdeflate-wasm in the browser).
+   * When provided it replaces fflate for every compressed entry; level 6 is
+   * used by default, level 12 when maxCompression is on. Output must be a raw
+   * RFC 1951 stream (no zlib/gzip header).
+   */
+  deflateRaw?: (data: Uint8Array, level: number) => Uint8Array;
+  /**
+   * Opt-in extra compression: with the built-in fflate path this also tries
+   * pako on large text; with an injected deflater it raises the level to 12.
    */
   maxCompression?: boolean;
+}
+
+const TEXT_EXTENSIONS = [".json", ".lang", ".mcmeta", ".txt", ".yml", ".yaml", ".properties", ".cfg", ".toml", ".xml"];
+/** Already-compressed payloads: deflating them again costs CPU for ~0 bytes. */
+const STORE_EXTENSIONS = [".ogg", ".zip", ".mcpack", ".mcaddon", ".jar", ".jpg", ".jpeg", ".webp", ".gz"];
+/** Tiny entries: the deflate stream overhead can exceed the savings. */
+const MIN_DEFLATE_BYTES = 64;
+
+/** Entries where zlib's deflate can still beat fflate: small text, not media. */
+function isTextEntry(path: string): boolean {
+  const lower = path.toLowerCase();
+  return TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+/** Entries that should be stored without a compressor pass (R3 perf). */
+function shouldStore(path: string): boolean {
+  const lower = path.toLowerCase();
+  return STORE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 /**
@@ -70,14 +93,25 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
   for (const path of vfs.list()) {
     const data = vfs.read(path)!;
     const name = encoder.encode(path);
+    // ZIP stores the name length as a uint16; a longer name would silently wrap
+    // and emit a corrupt archive (the read side could not open it).
+    if (name.length > 0xffff) throw new Error(`zip entry name too long (${name.length} bytes): ${path.slice(0, 80)}…`);
     let body: Uint8Array = data;
     let method = 0;
-    const candidates = [deflateSync(data, { level: 9 })];
-    if (options.maxCompression) candidates.push(pakoDeflateRaw(data, { level: 9, memLevel: 9 }));
-    for (const c of candidates) {
-      if (c.length < body.length) {
-        body = c;
+    if (data.length >= MIN_DEFLATE_BYTES && !shouldStore(path)) {
+      const custom = options.deflateRaw;
+      const deflated = custom !== undefined
+        ? custom(data, options.maxCompression ? 12 : 6)
+        : deflateSync(data, { level: 9 });
+      if (deflated.length < body.length) {
+        body = deflated;
         method = 8;
+        // Built-in fflate path only: pako's second pass helps large text.
+        // With an injected deflater (libdeflate) that pass is redundant.
+        if (custom === undefined && options.maxCompression && isTextEntry(path) && data.length >= 16 * 1024) {
+          const alt = pakoDeflateRaw(data, { level: 9, memLevel: 9 });
+          if (alt.length < body.length) body = alt;
+        }
       }
     }
     // Entry sizes stay 32-bit (only offsets get ZIP64 fields), so a bigger file

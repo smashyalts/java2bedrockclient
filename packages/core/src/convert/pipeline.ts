@@ -1,5 +1,9 @@
-import { DOS_TIME_MIN, readZipDetailed, writeZip } from "../io/zip.js";
+import { DOS_TIME_MIN, writeZip } from "../io/zip.js";
 import { VirtualFs } from "../io/vfs.js";
+import { parseOraxenConfigZips } from "../java/oraxen.js";
+import { resolveLimits } from "../policy.js";
+import { TextureCache } from "../image/textureCache.js";
+import { safeReportText } from "../io/pathSafe.js";
 import { JavaPack } from "../java/javaPack.js";
 import { mergeJavaPacks } from "../java/mergePacks.js";
 import { ConversionReport } from "../report/report.js";
@@ -26,6 +30,8 @@ import { blocksStage } from "./stages/blocksStage.js";
 import { packagingStage } from "./stages/packagingStage.js";
 import { optimizeStage } from "./stages/optimizeStage.js";
 import { buildModelEngineInput } from "../modelengine/modelEngineInput.js";
+import { equippableRecord, nullProtoRecord, numberRecord, stringRecord } from "../util/own.js";
+import { buildDisplayEntityYaml, buildDisplayEntityConfig } from "../bedrock/displayEntity.js";
 
 export interface ConvertResult {
   /** Bedrock resource pack (.mcpack = zip). */
@@ -53,6 +59,8 @@ export interface ConvertResult {
    * Unzip into `extensions/geysermodelengineextension/input/` and reload Geyser.
    */
   modelEngineInput: Uint8Array | undefined;
+  /** Number of items discovered in attached plugin config zips (for the UI). */
+  hintCount?: number;
   report: ReturnType<ConversionReport["toJSON"]>;
   /** Per-stage and hot-op timing breakdown for performance analysis. */
   timings: ReturnType<Timings["toJSON"]>;
@@ -141,6 +149,21 @@ export async function convertPack(
     );
   }
 
+  // Plugin config zips are parsed ONCE here, not by each caller: the pipeline
+  // needs the hints AND the parsed VFSs (ModelEngine blueprints live in the
+  // same zips). Callers may still pass pre-parsed hint tables; those win.
+  const configZips = options?.pluginConfigZips ?? [];
+  let parsedConfig: ReturnType<typeof parseOraxenConfigZips> | undefined;
+  if (configZips.length > 0) {
+    try {
+      parsedConfig = parseOraxenConfigZips(configZips);
+    } catch (err) {
+      throw new Error(
+        `A plugin config / datapack zip could not be read (${err instanceof Error ? err.message : String(err)}). ` +
+          `Remove it and convert again — the resource pack itself is unaffected.`,
+      );
+    }
+  }
   const opts: ConvertOptions = {
     packName: options?.packName ?? "Converted Pack",
     packNames: options?.packNames ?? DEFAULT_OPTIONS.packNames,
@@ -148,34 +171,48 @@ export async function convertPack(
     animate2dHeldItems: options?.animate2dHeldItems ?? DEFAULT_OPTIONS.animate2dHeldItems,
     namespaces: options?.namespaces ?? DEFAULT_OPTIONS.namespaces,
     modernBaseItem: options?.modernBaseItem ?? DEFAULT_OPTIONS.modernBaseItem,
-    baseItemHints: options?.baseItemHints ?? DEFAULT_OPTIONS.baseItemHints,
-    displayNameHints: options?.displayNameHints ?? DEFAULT_OPTIONS.displayNameHints,
-    equippableHints: options?.equippableHints ?? DEFAULT_OPTIONS.equippableHints,
-    cmdItemKeys: options?.cmdItemKeys ?? DEFAULT_OPTIONS.cmdItemKeys,
-    colorHints: options?.colorHints ?? DEFAULT_OPTIONS.colorHints,
-    backpackItems: options?.backpackItems ?? DEFAULT_OPTIONS.backpackItems,
-    furnitureItems: options?.furnitureItems ?? DEFAULT_OPTIONS.furnitureItems,
-    furnitureTransforms: options?.furnitureTransforms ?? DEFAULT_OPTIONS.furnitureTransforms,
-    configZipProvided: options?.configZipProvided ?? false,
+    // Hint tables are keyed by pack/plugin names. Rebuild them as
+    // null-prototype records with type-checked values: a model or config key
+    // such as "constructor" or "__proto__" must read back undefined, not an
+    // Object.prototype function (R-09).
+    baseItemHints: stringRecord(options?.baseItemHints ?? parsedConfig?.baseItems ?? DEFAULT_OPTIONS.baseItemHints),
+    displayNameHints: stringRecord(options?.displayNameHints ?? parsedConfig?.displayNames ?? DEFAULT_OPTIONS.displayNameHints),
+    equippableHints: equippableRecord(options?.equippableHints ?? parsedConfig?.equippables ?? DEFAULT_OPTIONS.equippableHints),
+    cmdItemKeys: stringRecord(options?.cmdItemKeys ?? parsedConfig?.cmdKeys ?? DEFAULT_OPTIONS.cmdItemKeys),
+    colorHints: numberRecord(options?.colorHints ?? parsedConfig?.colors ?? DEFAULT_OPTIONS.colorHints),
+    backpackItems: options?.backpackItems ?? parsedConfig?.backpacks ?? DEFAULT_OPTIONS.backpackItems,
+    furnitureItems: options?.furnitureItems ?? parsedConfig?.furniture ?? DEFAULT_OPTIONS.furnitureItems,
+    furnitureTransforms: nullProtoRecord(
+      options?.furnitureTransforms ?? parsedConfig?.furnitureTransforms ?? DEFAULT_OPTIONS.furnitureTransforms,
+    ),
+    configZipProvided: options?.configZipProvided ?? parsedConfig !== undefined,
     maxAnimationFrames: options?.maxAnimationFrames ?? DEFAULT_OPTIONS.maxAnimationFrames,
     optimizePack: options?.optimizePack ?? DEFAULT_OPTIONS.optimizePack,
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,
     buildTime: clampBuildTime(options?.buildTime),
+    zipDeflater: options?.zipDeflater,
+    limits: options?.limits,
   };
+  const limits = resolveLimits(options?.limits);
 
   const timings = new Timings();
   const ctx: ConversionContext = {
     java,
     bedrock: new VirtualFs(opts.optimizePack),
+    limits,
     options: opts,
     report: new ConversionReport(),
     timings,
     progress: progress ?? (() => {}),
     itemTextures: new Map(),
     terrainTextures: new Map(),
-    geyserMappings: { format_version: 2, items: {} },
+    blockTextureKeys: new Map(),
+    geyserMappings: {
+      format_version: 2,
+      items: Object.create(null) as ConversionContext["geyserMappings"]["items"],
+    },
     geyserBlocks: {},
     pendingGeometry: [],
     bowPullGroups: [],
@@ -183,17 +220,25 @@ export async function convertPack(
     configZipProvided: false,
     definitionTextures: new Map(),
     usedBedrockIdentifiers: new Set(),
-    textureCache: new Map(),
+    textureCache: new TextureCache(limits.textureCachePixels),
     geometryHandledTextures: new Set(),
     displayEntityMappings: [],
     inferredHostItems: new Map(),
     definitionHostItems: new Map(),
     resolvedModels: new Map(),
+    generatedNames: new Map(),
   };
   ctx.configZipProvided = opts.configZipProvided === true;
 
   for (const entry of unreadable) {
     ctx.report.error("ingest", entry.name, `could not extract from zip: ${entry.reason}`);
+  }
+  if (configZips.length > 16) {
+    ctx.report.approximated(
+      "ingest",
+      `${configZips.length} plugin config zips`,
+      `only the first 16 config zips are parsed — ${configZips.length - 16} archive(s) ignored`,
+    );
   }
 
   // Merge accounting. Only reported when several packs were combined — a single
@@ -253,6 +298,9 @@ export async function convertPack(
       ctx.report.converted("overlays", `${where}${applied.directory}`, [
         `${applied.files} asset file(s) applied over the base pack (Java pack format ${o.target})`,
       ]);
+      for (const note of applied.notes ?? []) {
+        ctx.report.approximated("overlays", `${where}${applied.directory}`, note);
+      }
     }
     if (o.skipped.length > 0) {
       ctx.report.converted("overlays", `${where}${o.skipped.length} overlay(s) for other versions`, [
@@ -277,7 +325,7 @@ export async function convertPack(
       ctx.progress(stage.name, 1, 1);
     }
   } finally {
-    finishTimings();
+    finishTimings(timings);
   }
 
   // Anything still pending after all stages ran was not consumed by the
@@ -313,19 +361,39 @@ export async function convertPack(
   // the GeyserModelEngine input bundle. Scan the main pack AND any plugin config
   // zips (blueprints often ship in the ModelEngine plugin folder, not the RP).
   const meSources = [inputVfs];
-  for (const zip of options?.pluginConfigZips ?? []) {
-    try {
-      meSources.push(readZipDetailed(zip).vfs);
-    } catch {
-      // Unreadable config zip — main-pack scan still runs.
-    }
+  // Reuse the config-zip VFSs parsed once at the top of convertPack instead of
+  // inflating every zip a second time (R2-26). A pre-parsed caller that also
+  // supplied raw pluginConfigZips without hints still gets its blueprints read
+  // only if the parse above ran; with hints-only callers there is nothing extra
+  // to scan.
+  if (parsedConfig?.sources !== undefined) {
+    for (const vfs of parsedConfig.sources) meSources.push(vfs);
   }
-  const meResult = buildModelEngineInput(meSources);
+  let meResult;
+  try {
+    meResult = buildModelEngineInput(meSources);
+  } catch (err) {
+    // buildModelEngineInput isolates per-model failures; a throw here is an
+    // internal/limit condition and must not discard the finished conversion.
+    meResult = { files: new Map(), models: [], failed: [{ source: ".bbmodel scan", reason: err instanceof Error ? err.message : String(err) }], approximations: [] };
+  }
   let modelEngineInput: Uint8Array | undefined;
   if (meResult.models.length > 0) {
-    const meVfs = new VirtualFs();
-    for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
-    modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime, maxCompression: opts.maxCompression });
+    try {
+      const meVfs = new VirtualFs();
+      for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
+      modelEngineInput = writeZip(meVfs, {
+        mtime: opts.buildTime,
+        maxCompression: opts.maxCompression,
+        deflateRaw: opts.zipDeflater,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      meResult.failed.push({ source: "modelengine_input.zip", reason: safeReportText(reason, 300) });
+      ctx.report.skipped("modelengine", "modelengine_input.zip", safeReportText(`not emitted: ${reason}`, 300));
+    }
+  }
+  if (modelEngineInput !== undefined) {
     ctx.report.converted(
       "modelengine",
       `${meResult.models.length} ModelEngine model(s) from .bbmodel blueprints`,
@@ -335,12 +403,19 @@ export async function convertPack(
       ],
     );
   }
-  for (const f of meResult.failed) ctx.report.skipped("modelengine", f.source, f.reason);
+  for (const f of meResult.failed) ctx.report.skipped("modelengine", safeReportText(f.source, 200), safeReportText(f.reason, 300));
+  for (const a of meResult.approximations) {
+    for (const note of a.notes) ctx.report.approximated("modelengine", safeReportText(a.source, 200), safeReportText(note, 300));
+  }
 
   const hasMappings = Object.keys(ctx.geyserMappings.items).length > 0;
   const hasBlocks = Object.keys(ctx.geyserBlocks).length > 0;
   const zipStart = now();
-  const mcpack = writeZip(ctx.bedrock, { mtime: opts.buildTime, maxCompression: opts.maxCompression });
+  const mcpack = writeZip(ctx.bedrock, {
+    mtime: opts.buildTime,
+    maxCompression: opts.maxCompression,
+    deflateRaw: opts.zipDeflater,
+  });
   timings.stage("zip.write", now() - zipStart);
   return {
     mcpack,
@@ -357,109 +432,8 @@ export async function convertPack(
         ? buildDisplayEntityConfig(new Set(ctx.displayEntityMappings.map((e) => e.type)))
         : undefined,
     modelEngineInput,
+    ...(parsedConfig !== undefined ? { hintCount: parsedConfig.items } : {}),
     report: ctx.report.toJSON(),
     timings: timings.toJSON(),
   };
-}
-
-/**
- * GeyserDisplayEntity extension mappings YAML for furniture items. The
- * extension equips the (already converted) custom item on a stand-in entity
- * wherever the server spawns an item_display, so Bedrock players see
- * furniture; per-item options let testers tune offsets.
- */
-function buildDisplayEntityYaml(
-  entries: {
-    key: string;
-    type: string;
-    identifier: string;
-    modelData?: number;
-    vanillaScale?: boolean;
-    scaleMultiplier?: number;
-    yOffset?: number;
-  }[],
-): string {
-  const lines = [
-    "# GeyserDisplayEntity mappings — generated by GeyserConverter.",
-    "# Requires the GeyserDisplayEntity Geyser extension:",
-    "#   https://github.com/GeyserExtensionists/GeyserDisplayEntity",
-    "# Install: drop the extension jar in Geyser's extensions/ folder, then put",
-    "# this file in extensions/geyserdisplayentity/Mappings/.",
-    "#",
-    "# Placement — rotation, height and (when enabled) scale — is applied at",
-    "# runtime by the extension reading the server's item_display entity. The",
-    "# pack ships only raw geometry; nothing is baked. This mirrors how",
-    "# production furniture packs convert 1:1, so a chair the server places",
-    "# stands upright and sits at the right height without per-item tuning.",
-    "#",
-    "# The exception is scale. A piece the plugin places with a display",
-    "# transform (FIXED, HEAD) picks up that entry from the model on Java —",
-    "# routinely a 1.7-3x enlargement the model is authored to rely on — and",
-    "# Bedrock has no client-side display transform, so it would render that",
-    "# much too small. vanilla-scale + vanilla-scale-multiplier put it back: the",
-    "# extension sets the Bedrock entity scale to the plugin's own scale times",
-    "# the multiplier, and the multiplier is the model's display scale, so the",
-    "# product is the Java size. Furniture placed with NONE needs no correction",
-    "# and leaves vanilla-scale off.",
-    "#",
-    "# y-offset is 0 for furniture the extension repositions live; NONE-transform",
-    "# furniture (no runtime transform) gets a negative y-offset so it's seated",
-    "# instead of hanging at the item anchor. The global default y-offset (-0.5)",
-    "# lives in config.yml. If a piece still floats, lower its y-offset here; if",
-    "# it sinks, raise it.",
-    "mappings:",
-  ];
-  for (const e of entries) {
-    lines.push(`  ${e.key}:`);
-    lines.push(`    type: "${e.type}"`);
-    if (e.modelData !== undefined) {
-      lines.push(`    model-data: ${e.modelData}`);
-      lines.push(`    item-identifier: "none"`);
-    } else {
-      lines.push(`    item-identifier: "${e.identifier}"`);
-    }
-    const vanilla = e.vanillaScale ?? false;
-    lines.push("    displayentityoptions:");
-    lines.push(`      y-offset: ${(e.yOffset ?? 0).toFixed(3)}`);
-    lines.push(`      vanilla-scale: ${vanilla}`);
-    lines.push(`      vanilla-scale-multiplier: ${vanilla ? (e.scaleMultiplier ?? 1).toFixed(4) : 0}`);
-    lines.push("      hand: false");
-  }
-  return lines.join("\n") + "\n";
-}
-
-/**
- * GeyserDisplayEntity config.yml. The global `y-offset` (-0.5) and `height`
- * (1.7) here are what seat furniture on the floor — the per-item mappings keep
- * y-offset 0 and rely on these. Without a matching config the stand-in entity
- * renders the model at chest height, so furniture floats ~1 block up. This
- * mirrors the config a production 1:1 furniture server runs, so we always emit
- * it alongside the mappings. `hide-types` (default minecraft:bone) hides stray
- * vanilla item-displays; any furniture base item that lands in it is removed so
- * the furniture isn't hidden too.
- */
-const HIDE_TYPE_DEFAULTS = ["minecraft:bone"];
-
-function buildDisplayEntityConfig(furnitureBaseItems: Set<string>): string {
-  const hideTypes = HIDE_TYPE_DEFAULTS.filter((t) => !furnitureBaseItems.has(t));
-  const yamlList = (items: string[]): string =>
-    items.length === 0 ? " []" : "\n" + items.map((t) => `  - "${t}"`).join("\n");
-  return [
-    "# GeyserDisplayEntity config.yml — generated by GeyserConverter.",
-    "# Drop this in extensions/geyserdisplayentity/config.yml (back up your own",
-    "# first if you've customised it). The general values below seat furniture on",
-    "# the floor — y-offset/height compensate for the stand-in entity's chest",
-    "# anchor. Without them furniture floats ~1 block up. hide-types hides stray",
-    "# vanilla item-displays; this converter's furniture base items are removed",
-    "# from it so they render instead of being hidden.",
-    "general:",
-    "  use-legacy-models: true",
-    "  height: 1.7",
-    "  y-offset: -0.5",
-    "  vanilla-scale: false",
-    "  vanilla-scale-multiplier: 1",
-    "  hand: false",
-    `hide-types:${yamlList(hideTypes)}`,
-    "",
-  ].join("\n");
 }
