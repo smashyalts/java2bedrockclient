@@ -63,7 +63,25 @@ export function extractLegacyVariants(
 
       for (const override of model.overrides) {
         const predicate = override.predicate ?? {};
-        const cmd = predicate["custom_model_data"];
+        const rawCmd = predicate["custom_model_data"];
+        // custom_model_data lands verbatim in geyser_mappings.json (Geyser
+        // expects an integer); strings/objects/null were copied through and
+        // produced an invalid mapping (R2-15).
+        if (
+          rawCmd !== undefined &&
+          !(typeof rawCmd === "number" && Number.isFinite(rawCmd) && Number.isInteger(rawCmd) && Number.isSafeInteger(rawCmd))
+        ) {
+          out.unsupported.push({
+            origin: `${path} → ${String(override.model)}`,
+            reason: `custom_model_data ${String(rawCmd).slice(0, 40)} is not a finite integer — override skipped`,
+          });
+          continue;
+        }
+        if (typeof override.model !== "string" || override.model === "") {
+          out.unsupported.push({ origin: path, reason: "override model is not a resource location string — override skipped" });
+          continue;
+        }
+        const cmd = rawCmd as number | undefined;
         const extraPredicates = legacyOverridePredicates(predicate, `${path} → ${override.model}`, out);
 
         if (cmd !== undefined) {
@@ -114,8 +132,17 @@ function legacyOverridePredicates(
   out: VariantExtraction,
 ): VariantPredicate[] {
   const extraPredicates: VariantPredicate[] = [];
-  const charged = predicate["charged"];
-  const firework = predicate["firework"];
+  // charged/firework were compared with `!== 0`, so the string "0" (or any
+  // non-number) flipped the test and emitted a charge predicate for every state
+  // (R2-15). Validate the number first, then compare.
+  for (const key of ["charged", "firework"] as const) {
+    const raw = predicate[key];
+    if (raw !== undefined && (typeof raw !== "number" || !Number.isFinite(raw))) {
+      out.unsupported.push({ origin, reason: `non-numeric predicate "${key}: ${String(raw)}" ignored` });
+    }
+  }
+  const charged = typeof predicate["charged"] === "number" && Number.isFinite(predicate["charged"]) ? predicate["charged"] : undefined;
+  const firework = typeof predicate["firework"] === "number" && Number.isFinite(predicate["firework"]) ? predicate["firework"] : undefined;
   if (firework !== undefined && firework !== 0) {
     extraPredicates.push({ type: "match", property: "charge_type", value: "rocket" });
   } else if (firework === 0) {
@@ -268,6 +295,28 @@ export function extractModernVariants(
 function flattenNode(
   node: ItemModelNode,
   predicates: VariantPredicate[],
+  ctx: { pack: string; baseItem: string | undefined; origin: string; out: VariantExtraction; depth?: number },
+  priority?: number,
+): void {
+  const depth = ctx.depth ?? 0;
+  if (depth > 64) {
+    ctx.out.unsupported.push({
+      origin: ctx.origin,
+      reason: "item model definition nested deeper than 64 levels — remaining branches skipped",
+    });
+    return;
+  }
+  ctx.depth = depth + 1;
+  try {
+    flattenNodeBody(node, predicates, ctx, priority);
+  } finally {
+    ctx.depth = depth;
+  }
+}
+
+function flattenNodeBody(
+  node: ItemModelNode,
+  predicates: VariantPredicate[],
   ctx: { pack: string; baseItem: string | undefined; origin: string; out: VariantExtraction },
   priority?: number,
 ): void {
@@ -344,8 +393,24 @@ function flattenNode(
         return;
       }
       // Java scales the property value before threshold comparison; forward it.
-      const scale = typeof node["scale"] === "number" ? (node["scale"] as number) : undefined;
-      const entries = [...(node.entries ?? [])].sort((a, b) => a.threshold - b.threshold);
+      const scale = typeof node["scale"] === "number" && Number.isFinite(node["scale"]) ? (node["scale"] as number) : undefined;
+      const rawEntries = Array.isArray(node.entries) ? node.entries : [];
+      const entries = rawEntries
+        .filter(
+          (e): e is { threshold: number; model: ItemModelNode } =>
+            e !== null &&
+            typeof e === "object" &&
+            typeof (e as { threshold?: unknown }).threshold === "number" &&
+            Number.isFinite((e as { threshold: number }).threshold) &&
+            (e as { model?: unknown }).model !== undefined,
+        )
+        .sort((a, b) => a.threshold - b.threshold);
+      if (entries.length !== rawEntries.length) {
+        ctx.out.unsupported.push({
+          origin: ctx.origin,
+          reason: `range_dispatch on "${property}" has ${rawEntries.length - entries.length} malformed entr(ies) with a non-finite threshold or missing model — ignored`,
+        });
+      }
       entries.forEach((entry, i) => {
         flattenNode(
           entry.model,

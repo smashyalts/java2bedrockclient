@@ -21,6 +21,7 @@ import {
 import { renderModelIcon } from "../../image/modelRender.js";
 import { safeName } from "./itemsStage.js";
 import { fitFilePath, fitPathName } from "../../util/packPath.js";
+import { uniqueGeneratedName } from "../../util/generatedName.js";
 
 /**
  * Path budget for the bow name (see {@link fitPathName}): its stage textures
@@ -226,7 +227,16 @@ function buildSpriteBow(
     const stage = stages[i]!;
     const texId = texIds[i]!;
     allTextureIds.add(texId);
-    const outPath = `textures/geyser_custom/bow_${name}_${stage.shortname}`;
+    // Bow stage textures share the flat `textures/geyser_custom/` directory
+    // with 2D item icons; allocate through the same "icon" registry so a model
+    // id sanitising to `bow_<name>_default` cannot overwrite one (R2-17).
+    const texName = uniqueGeneratedName(
+      ctx.generatedNames,
+      "icon",
+      `bow|${name}|${stage.shortname}`,
+      "textures/geyser_custom/.png".length,
+    );
+    const outPath = `textures/geyser_custom/${texName}`;
     const image = loadFirstFrame(ctx, texId);
     if (image === undefined) {
       ctx.report.skipped("bow-pull", stage.resolved.id, `texture ${texId} missing from pack`);

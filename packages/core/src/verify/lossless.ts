@@ -3,7 +3,7 @@ import { sha256 } from "@noble/hashes/sha2";
 import { readZipDetailed } from "../io/zip.js";
 import type { VirtualFs } from "../io/vfs.js";
 import { parseLenientJson } from "../java/json.js";
-import { repairPngStream } from "../image/png.js";
+import { precheckPngBytes, repairPngStream } from "../image/png.js";
 
 /**
  * Lossless verifier for the pack optimizer.
@@ -225,11 +225,13 @@ function collectSoundRefs(vfs: VirtualFs): Set<string> {
   return refs;
 }
 
-function walkStrings(value: unknown, visit: (s: string) => void): void {
+function walkStrings(value: unknown, visit: (s: string) => void, depth = 0): void {
+  // Depth cap: deep JSON must not overflow the stack in the verifier.
+  if (depth > 200) return;
   if (typeof value === "string") visit(value);
-  else if (Array.isArray(value)) for (const v of value) walkStrings(v, visit);
+  else if (Array.isArray(value)) for (const v of value) walkStrings(v, visit, depth + 1);
   else if (value !== null && typeof value === "object") {
-    for (const v of Object.values(value as Record<string, unknown>)) walkStrings(v, visit);
+    for (const v of Object.values(value as Record<string, unknown>)) walkStrings(v, visit, depth + 1);
   }
 }
 
@@ -242,18 +244,19 @@ function walkStrings(value: unknown, visit: (s: string) => void): void {
 function canonicalJson(text: string, pixels: PixelIndex): string | undefined {
   const value = parseLenientJson(text.replace(/^﻿/, ""));
   if (value === undefined) return undefined;
-  const canon = (v: unknown): unknown => {
+  const canon = (v: unknown, depth = 0): unknown => {
+    if (depth > 200) return "<too-deep>";
     if (typeof v === "string") {
       if (!TEXTURE_REF.test(v)) return v;
       const path = stripPng(v) + ".png";
       const key = pixels.key(path);
       return key !== undefined ? `<pixels:${key}>` : pixels.has(path) ? `<undecodable:${v}>` : `<missing:${v}>`;
     }
-    if (Array.isArray(v)) return v.map(canon);
+    if (Array.isArray(v)) return v.map((x) => canon(x, depth + 1));
     if (v !== null && typeof v === "object") {
       const out: [string, unknown][] = Object.keys(v as object)
         .sort()
-        .map((k) => [k, canon((v as Record<string, unknown>)[k])]);
+        .map((k) => [k, canon((v as Record<string, unknown>)[k], depth + 1)]);
       return out;
     }
     return v;
@@ -339,6 +342,14 @@ function describePixelDiff(a: Uint8Array, b: Uint8Array): string {
  * that is not a decodable PNG.
  */
 export function decodeReferencePng(bytes: Uint8Array): Rgba16Image | undefined {
+  // Validate IHDR + the IDAT stream with the shared fail-closed precheck
+  // before handing bytes to UPNG, whose pako inflate and unfilter are
+  // otherwise unbounded (R2-27).
+  try {
+    precheckPngBytes(bytes);
+  } catch {
+    return undefined;
+  }
   let png: {
     width: number;
     height: number;

@@ -39,6 +39,8 @@ interface EncodeJob {
 }
 
 const ENCODE_POOL_THRESHOLD = 24;
+/** Queued RGBA pixels that trigger an encode flush (~128 MB of RGBA). */
+const ENCODE_FLUSH_PIXELS = 32 * 1024 * 1024;
 
 function prettyName(id: string): string {
   const path = parseResourceLocation(id).path;
@@ -82,6 +84,24 @@ export const itemsStage: PipelineStage = {
     const variants = [...legacy.variants, ...modern.variants];
     const seen = new Set<string>();
     const encodeJobs: EncodeJob[] = [];
+    let queuedPixels = 0;
+    const encoder = ctx.options.pngEncoder;
+    // Flush the deferred icon encodes once their RGBA passes a pixel budget.
+    // The old code buffered every icon of every variant until the whole stage
+    // ended, so a craft-pack with many large sprites could queue gigabytes
+    // (R2-03). Each variant adds at most one icon; the flush check runs after
+    // every variant.
+    const flush = async (): Promise<void> => {
+      if (encodeJobs.length === 0) return;
+      const jobs = encodeJobs.splice(0);
+      queuedPixels = 0;
+      if (encoder !== undefined && jobs.length >= ENCODE_POOL_THRESHOLD) {
+        const pngs = await encoder.encode(jobs.map((j) => j.image));
+        jobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
+      } else {
+        for (const j of jobs) ctx.bedrock.write(j.path, encodePng(j.image));
+      }
+    };
     let done = 0;
     for (const variant of variants) {
       done++;
@@ -94,23 +114,19 @@ export const itemsStage: PipelineStage = {
       const dedupeKey = `${variant.baseItem ?? "?"}|${JSON.stringify(variant.source)}|${variant.model}|${JSON.stringify(variant.predicates)}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
+      const jobsBefore = encodeJobs.length;
       try {
         convertVariant(ctx, variant, encodeJobs);
       } catch (err) {
         ctx.report.error("items", `${variant.origin} → ${variant.model}`, err instanceof Error ? err.message : String(err));
       }
+      for (let i = jobsBefore; i < encodeJobs.length; i++) {
+        queuedPixels += encodeJobs[i]!.image.width * encodeJobs[i]!.image.height;
+      }
+      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
     }
 
-    // Flush PNG encodes in parallel via the worker pool when available.
-    if (encodeJobs.length > 0) {
-      const encoder = ctx.options.pngEncoder;
-      if (encoder !== undefined && encodeJobs.length >= ENCODE_POOL_THRESHOLD) {
-        const pngs = await encoder.encode(encodeJobs.map((j) => j.image));
-        encodeJobs.forEach((j, i) => ctx.bedrock.write(j.path, pngs[i]!));
-      } else {
-        for (const j of encodeJobs) ctx.bedrock.write(j.path, encodePng(j.image));
-      }
-    }
+    await flush();
 
     ctx.progress("items", variants.length, variants.length);
   },
@@ -178,7 +194,18 @@ function convertSpriteVariant(ctx: ConversionContext, variant: ItemVariant, reso
   // to the same identifier (`ruby-sword` / `ruby_sword`) get distinct icon
   // paths instead of the second silently reusing the first's icon (R-04).
   const name = uniqueGeneratedName(ctx.generatedNames, "icon", variant.model, ICON_PATH_RESERVED);
-  const iconKey = colorHint !== undefined ? `${name}_${colorHint.toString(16)}` : name;
+  // A tinted copy gets its own registry name (seed keeps the historical
+  // `<model>_<hex>` spelling) so it cannot collide with another model's icon
+  // or a plain name (R2-17).
+  const iconKey =
+    colorHint !== undefined
+      ? uniqueGeneratedName(
+          ctx.generatedNames,
+          "icon",
+          `${variant.model}_${colorHint.toString(16)}`,
+          ICON_PATH_RESERVED,
+        )
+      : name;
   const outPath = `textures/geyser_custom/${iconKey}.png`;
 
   // Opt-in: a single-layer animated sprite can play its animation while HELD via

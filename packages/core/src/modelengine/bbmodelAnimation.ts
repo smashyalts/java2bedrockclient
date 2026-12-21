@@ -1,4 +1,5 @@
 import type { BbModel, BbKeyframe } from "./bbmodel.js";
+import { makeUnique } from "../util/unique.js";
 
 /**
  * Convert a bbmodel's animations to a Bedrock `animations` file.
@@ -36,6 +37,7 @@ export function bbmodelToAnimations(
   if (anims.length === 0) return undefined;
 
   const animations: Record<string, BedrockAnimation> = {};
+  const uniqueAnimName = makeUnique(new Set<string>());
   let multiPoint = 0;
   let nonLinear = 0;
   let loopModes = 0;
@@ -65,8 +67,7 @@ export function bbmodelToAnimations(
     // second would silently replace the first — losing an animation the
     // MythicMobs config still references by name.
     const base = `animation.${modelId}.${sanitize(anim.name) ?? "anim"}`;
-    let name = base;
-    for (let i = 2; name in animations; i++) name = `${base}_${i}`;
+    const name = uniqueAnimName(base);
     animations[name] = {
       loop: anim.loop === "loop" || anim.loop === true ? true : undefined,
       animation_length: anim.length,

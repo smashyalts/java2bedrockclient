@@ -1,5 +1,5 @@
 import { inflateRawBounded } from "./inflate.js";
-import { sanitizeMemberName } from "./pathSafe.js";
+import { safeReportText, sanitizeMemberName } from "./pathSafe.js";
 
 /**
  * Resilient zip reader. Pack "protection" tools (Oraxen, PackSquash modes)
@@ -21,19 +21,24 @@ export interface ZipReadResult {
   failed: { name: string; reason: string }[];
 }
 
+/** Remaining decompression bytes shared across one or more archives. */
+export interface ByteBudget {
+  remaining: number;
+}
+
 const EOCD_SIG = 0x06054b50;
 const CDIR_SIG = 0x02014b50;
 const LOCAL_SIG = 0x04034b50;
 const ZIP64_EOCD_SIG = 0x06064b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
-/** Refuse to allocate more than this for one entry (defends lying size fields). */
-const MAX_ENTRY_SIZE = 256 * 1024 * 1024;
+/** Refuse to inflate more than this for one entry. */
+export const MAX_ENTRY_SIZE = 128 * 1024 * 1024;
 /** Total uncompressed bytes one archive may expand to (zip-bomb budget). */
-const MAX_TOTAL_UNCOMPRESSED = 1024 * 1024 * 1024;
+export const MAX_TOTAL_UNCOMPRESSED = 512 * 1024 * 1024;
 /** Central-directory entry cap (ZIP64 archives can claim billions). */
 const MAX_ZIP_ENTRIES = 200_000;
 
-export function readZipResilient(bytes: Uint8Array): ZipReadResult {
+export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): ZipReadResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const result: ZipReadResult = { entries: [], failed: [] };
 
@@ -44,7 +49,7 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
   // (measured 182 ms for a 200 MB non-zip).
   let eocd = -1;
   const eocdFloor = Math.max(0, bytes.length - 22 - 0xffff);
-  for (let i = bytes.length - 22; i >= eocdFloor; i--) {
+  for (let i = bytes.length - 22; i >= eocdFloor && i >= 0; i--) {
     if (view.getUint32(i, true) === EOCD_SIG) {
       eocd = i;
       break;
@@ -57,7 +62,7 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
   let cdirSize = view.getUint32(eocd + 12, true);
 
   // ZIP64. Packs from ItemsAdder/Nexo routinely pass 65,535 entries, and any
-  // writer that does stores 0xFFFF / 0xFFFFFFFF sentinels here and puts the real
+  // writer that stores 0xFFFF / 0xFFFFFFFF sentinels here and puts the real
   // values in a ZIP64 record. Reading only the 32-bit fields made those archives
   // fail as "central directory not found" despite being perfectly valid.
   if (totalEntries === 0xffff || claimedCdirOffset === 0xffffffff || cdirSize === 0xffffffff) {
@@ -72,9 +77,9 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
 
   // Junk may be prepended to the file, shifting real offsets. Locate the actual
   // central directory start by scanning for its signature near the claimed offset.
-  if (cdirOffset >= bytes.length || view.getUint32(cdirOffset, true) !== CDIR_SIG) {
+  if (cdirOffset + 4 > bytes.length || view.getUint32(cdirOffset, true) !== CDIR_SIG) {
     const guess = eocd - cdirSize;
-    if (guess >= 0 && guess < bytes.length - 4 && view.getUint32(guess, true) === CDIR_SIG) {
+    if (guess >= 0 && guess + 4 <= bytes.length && view.getUint32(guess, true) === CDIR_SIG) {
       cdirOffset = guess;
     } else {
       throw new Error("central directory not found");
@@ -88,9 +93,11 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
   const seen = new Set<string>();
   if (totalEntries > MAX_ZIP_ENTRIES) throw new Error(`zip has too many entries (${totalEntries} > ${MAX_ZIP_ENTRIES})`);
   // Shared decompression budget: a single entry is capped at MAX_ENTRY_SIZE and
-  // the whole archive at MAX_TOTAL_UNCOMPRESSED, so 512 MB of tiny compressed
-  // entries cannot expand into hundreds of GB (R-01).
-  let budget = MAX_TOTAL_UNCOMPRESSED;
+  // the whole archive at MAX_TOTAL_UNCOMPRESSED. The allowance is debited
+  // BEFORE extraction and refunded only for bytes not produced, so entries
+  // that fail on a bomb still charge the budget (R2-07).
+  const budget: ByteBudget = sharedBudget ?? { remaining: MAX_TOTAL_UNCOMPRESSED };
+  if (budget.remaining <= 0) throw new Error("archive decompression budget exhausted");
 
   for (let i = 0; i < totalEntries && ptr + 46 <= bytes.length; i++) {
     if (view.getUint32(ptr, true) !== CDIR_SIG) break;
@@ -105,22 +112,24 @@ export function readZipResilient(bytes: Uint8Array): ZipReadResult {
     ptr += 46 + nameLength + extraLength + commentLength;
 
     if (rawName.endsWith("/") || rawName.length === 0) continue; // directory
-    // Reject `..`, absolute/drive paths, control characters BEFORE reading the
-    // entry: downstream tools that extract the emitted pack trust member names.
+    // Reject `..`, absolute/drive paths, Windows-unsafe names BEFORE reading
+    // the entry: downstream tools that extract the emitted pack trust names.
     const name = sanitizeMemberName(rawName);
     if (name === undefined) {
-      result.failed.push({ name: rawName, reason: "unsafe path in archive member name" });
+      result.failed.push({ name: safeReportText(rawName, 200), reason: "unsafe path in archive member name" });
       continue;
     }
     if (seen.has(name)) continue; // duplicate entry (protection trick) — first wins
     seen.add(name);
 
     try {
-      const data = extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize, Math.min(MAX_ENTRY_SIZE, budget));
-      budget -= data.length;
+      const data = extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize, budget);
       result.entries.push({ name, data });
     } catch (err) {
-      result.failed.push({ name, reason: err instanceof Error ? err.message : String(err) });
+      result.failed.push({
+        name: safeReportText(name, 200),
+        reason: safeReportText(err instanceof Error ? err.message : String(err), 300),
+      });
     }
   }
 
@@ -138,7 +147,7 @@ function extractEntry(
   method: number,
   compressedSize: number,
   uncompressedSize: number,
-  maxBytes: number,
+  budget: ByteBudget,
 ): Uint8Array {
   if (localOffset < 0 || localOffset + 30 > bytes.length) {
     throw new Error("local header out of bounds");
@@ -158,15 +167,23 @@ function extractEntry(
   // 0xFFFFFFFF everywhere, which makes size-trusting extractors allocate 4 GB).
   // We never allocate from it — the bounded inflate stops the moment the real
   // output passes the entry/total budget.
-  if (maxBytes <= 0) throw new Error("archive decompression budget exhausted");
+  const allowance = Math.min(MAX_ENTRY_SIZE, budget.remaining);
+  if (allowance <= 0) throw new Error("archive decompression budget exhausted");
+  // Charge the allowance up front; refund the unused part only on success. A
+  // crafted archive pointing 65k entries at one bomb therefore exhausts the
+  // shared budget instead of inflating it 65k times.
+  budget.remaining -= allowance;
 
   const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
   if (method === 0) {
-    if (compressedSize > maxBytes) throw new Error(`stored entry exceeds the ${maxBytes} byte decompression budget`);
+    if (compressedSize > allowance) throw new Error(`stored entry exceeds the ${allowance} byte decompression budget`);
+    budget.remaining += allowance - compressedSize;
     return compressed.slice();
   }
   if (method === 8) {
-    return inflateRawBounded(compressed, maxBytes, `zip entry ${name}`);
+    const data = inflateRawBounded(compressed, allowance, `zip entry ${safeReportText(name, 80)}`);
+    budget.remaining += allowance - data.length;
+    return data;
   }
   throw new Error(`unsupported compression method ${method}`);
 }

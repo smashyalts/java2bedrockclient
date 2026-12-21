@@ -1,7 +1,8 @@
 import { VirtualFs } from "./vfs.js";
 import type { ReadZipResult } from "./zip.js";
 import { gunzipBounded } from "./inflate.js";
-import { sanitizeMemberName } from "./pathSafe.js";
+import { safeReportText, sanitizeMemberName } from "./pathSafe.js";
+import type { ByteBudget } from "./zipReader.js";
 
 /** gzip magic: 0x1f 0x8b. */
 export function isGzip(bytes: Uint8Array): boolean {
@@ -11,9 +12,11 @@ export function isGzip(bytes: Uint8Array): boolean {
 const BLOCK = 512;
 const decoder = new TextDecoder();
 /** Uncompressed tar budget for a single .tar.gz upload (zip-bomb cap, R-01). */
-const MAX_TAR_BYTES = 1024 * 1024 * 1024;
+export const MAX_TAR_BYTES = 256 * 1024 * 1024;
 /** Entry cap for an uncompressed tar stream. */
 const MAX_TAR_ENTRIES = 200_000;
+/** Cap on a GNU longname ('L') or pax ('x'/'g') payload decoded into a string. */
+const MAX_METADATA_BYTES = 16 * 1024;
 
 /** Read a NUL-terminated ASCII field from a header block. */
 function readStr(block: Uint8Array, offset: number, length: number): string {
@@ -76,12 +79,20 @@ export function parseTar(bytes: Uint8Array): { name: string; data: Uint8Array }[
     const data = bytes.subarray(dataStart, dataEnd);
 
     if (typeflag === 0x4c /* 'L' GNU longname */) {
-      overrideName = readStr(data, 0, data.length).replace(/\0+$/, "");
+      // Metadata payloads are charged against no per-entry budget, so a 1 GiB
+      // 'L' payload decoded into a JS string was a memory/report amplifier
+      // (R2-08). Real long names are a few hundred bytes; cap hard.
+      overrideName =
+        size <= MAX_METADATA_BYTES ? readStr(data, 0, data.length).replace(/\0+$/, "") : undefined;
     } else if (typeflag === 0x78 /* 'x' */ || typeflag === 0x67 /* 'g' */) {
       // pax header: records "<len> key=value\n"; we only want path.
-      const text = decoder.decode(data);
-      const m = text.match(/\d+ path=([^\n]*)\n/);
-      if (m) overrideName = m[1];
+      if (size <= MAX_METADATA_BYTES) {
+        const text = decoder.decode(data);
+        const m = text.match(/\d+ path=([^\n]*)\n/);
+        if (m) overrideName = m[1];
+      } else {
+        overrideName = undefined;
+      }
     } else if (typeflag === 0 || typeflag === 0x30 /* '0' regular */) {
       let name = overrideName;
       if (name === undefined) {
@@ -96,7 +107,9 @@ export function parseTar(bytes: Uint8Array): { name: string; data: Uint8Array }[
       // phantom entries reached the merge report and the output zip.
       if (name !== "" && !name.endsWith("/") && totalBytes + data.length <= MAX_TAR_BYTES) {
         totalBytes += data.length;
-        files.push({ name, data: data.slice() });
+        // View into the tar buffer (already copied out of the gunzip buffer):
+        // no second 256 MB copy, and the tar buffer is freed once the VFS is.
+        files.push({ name, data });
       }
     } else {
       // Directory ('5') or other metadata — skip, clear any pending name.
@@ -112,15 +125,18 @@ export function parseTar(bytes: Uint8Array): { name: string; data: Uint8Array }[
 }
 
 /** Decompress a .tar.gz / .tgz and read it into a VirtualFs. */
-export function readTarGzDetailed(bytes: Uint8Array): ReadZipResult {
+export function readTarGzDetailed(bytes: Uint8Array, sharedBudget?: ByteBudget): ReadZipResult {
+  const limit = sharedBudget !== undefined ? Math.min(MAX_TAR_BYTES, Math.max(0, sharedBudget.remaining)) : MAX_TAR_BYTES;
+  if (limit <= 0) throw new Error("archive decompression budget exhausted");
   // Bounded gunzip: a tiny gzip can expand ~1000× (a 200-byte bomb → GBs).
-  const tar = gunzipBounded(bytes, MAX_TAR_BYTES, "tar.gz archive");
+  const tar = gunzipBounded(bytes, limit, "tar.gz archive");
+  if (sharedBudget !== undefined) sharedBudget.remaining -= tar.length;
   const vfs = new VirtualFs();
   const failed: { name: string; reason: string }[] = [];
   for (const entry of parseTar(tar)) {
     const name = sanitizeMemberName(entry.name);
     if (name === undefined) {
-      failed.push({ name: entry.name, reason: "unsafe path in archive member name" });
+      failed.push({ name: safeReportText(entry.name, 200), reason: "unsafe path in archive member name" });
       continue;
     }
     vfs.write(name, entry.data);

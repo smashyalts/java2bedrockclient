@@ -1,5 +1,6 @@
 import { load } from "js-yaml";
 import { readZipDetailed } from "../io/zip.js";
+import type { ByteBudget } from "../io/zipReader.js";
 import type { VirtualFs } from "../io/vfs.js";
 import {
   displayContextOf,
@@ -47,7 +48,15 @@ import { isDatapack, parseDatapack } from "./datapack.js";
  * item" our Geyser mappings need, so parsing these files removes manual
  * per-item base assignment entirely.
  */
-export type OraxenHints = ConfigHints;
+export type OraxenHints = ConfigHints & {
+  /** Parsed config-zip VFSs, reused by the ModelEngine scan (no second inflate). */
+  sources?: VirtualFs[];
+};
+
+/** Maximum plugin config zips parsed for one conversion. */
+export const MAX_CONFIG_ZIPS = 16;
+/** Shared uncompressed-byte budget across every plugin config zip. */
+export const MAX_CONFIG_ZIP_BYTES = 512 * 1024 * 1024;
 
 export function parseOraxenConfigZip(zipBytes: Uint8Array): OraxenHints {
   return parseOraxenConfigZips([zipBytes]);
@@ -76,6 +85,7 @@ export function parseOraxenConfigZips(zips: Uint8Array[]): OraxenHints {
     furnitureTransforms: Object.create(null) as Record<string, FurnitureTransform>,
     files: 0,
     items: 0,
+    sources: [],
   };
   const backpackSet = new Set<string>();
   const furnitureSet = new Set<string>();
@@ -86,8 +96,13 @@ export function parseOraxenConfigZips(zips: Uint8Array[]): OraxenHints {
   // documents (the zip and YAML used to be read twice per upload).
   const templates = new Map<string, Record<string, unknown>>();
   const opened: { vfs: VirtualFs; docs: Map<string, unknown> }[] = [];
-  for (const zipBytes of zips) {
-    const { vfs } = readZipDetailed(zipBytes);
+  // One decompression budget shared by every config zip: each archive having
+  // its own 512 MB allowance let a handful of small zips exhaust the worker
+  // (R2-26). The parsed VFSs are kept and handed to the ModelEngine scan so
+  // the zips are inflated once, not twice.
+  const budget: ByteBudget = { remaining: MAX_CONFIG_ZIP_BYTES };
+  for (const zipBytes of zips.slice(0, MAX_CONFIG_ZIPS)) {
+    const { vfs } = readZipDetailed(zipBytes, budget);
     const docs = new Map<string, unknown>();
     for (const path of listYaml(vfs)) {
       const text = vfs.readText(path);
@@ -114,6 +129,7 @@ export function parseOraxenConfigZips(zips: Uint8Array[]): OraxenHints {
   finalizeCraftEngine(craftEngine, furnitureSet, hints);
   hints.backpacks = [...backpackSet].filter((k) => !k.includes("|"));
   hints.furniture = [...furnitureSet];
+  hints.sources = opened.map((o) => o.vfs);
   return hints;
 }
 
@@ -194,23 +210,45 @@ function resolveTemplate(
   return substitutePlaceholders(obj, key);
 }
 
+/** Upper bound on objects visited by one YAML walk (alias-DAG defense). */
+const MAX_YAML_VISITS = 200_000;
+
+interface MergeWalkState {
+  cache: WeakMap<object, Record<string, unknown>>;
+  visits: number;
+}
+
+/** Copy own properties onto a fresh null-prototype record (defines, never assigns). */
+function copyRecord(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(base)) {
+    Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+  }
+  for (const [k, v] of Object.entries(over)) {
+    Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
 /** Deep-merge `over` onto `base` (objects merge recursively, scalars/arrays overwrite). */
 function deepMerge(
   base: Record<string, unknown>,
   over: Record<string, unknown>,
   depth = 0,
+  state?: MergeWalkState,
 ): Record<string, unknown> {
+  const st: MergeWalkState = state ?? { cache: new WeakMap<object, Record<string, unknown>>(), visits: 0 };
+  // YAML anchors can build cyclic graphs AND alias DAGs (one subgraph referenced
+  // twice per level = 2^depth work). A depth cap alone bounded the stack but not
+  // the work (R2-10). Memoize the merged result per visited source object so a
+  // shared subgraph is expanded once, and stop recursing past a visit budget.
+  st.visits++;
+  if (depth > 32 || st.visits > MAX_YAML_VISITS) return copyRecord(base, over);
+  const cached = st.cache.get(over);
+  if (cached !== undefined) return copyRecord(base, cached);
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(base)) {
     Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
-  }
-  // YAML anchors can build cyclic graphs (js-yaml with maxAliases: -1) and
-  // obliterate the stack in a recursive merge; stop recursing past a sane depth.
-  if (depth > 32) {
-    for (const [k, v] of Object.entries(over)) {
-      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
-    }
-    return out;
   }
   for (const [k, v] of Object.entries(over)) {
     const b = Object.hasOwn(out, k) ? out[k] : undefined;
@@ -219,31 +257,48 @@ function deepMerge(
       b !== null && typeof b === "object" && !Array.isArray(b) &&
       v !== null && typeof v === "object" && !Array.isArray(v)
     ) {
-      merged = deepMerge(b as Record<string, unknown>, v as Record<string, unknown>, depth + 1);
+      merged = deepMerge(b as Record<string, unknown>, v as Record<string, unknown>, depth + 1, st);
     }
     Object.defineProperty(out, k, { value: merged, enumerable: true, writable: true, configurable: true });
   }
+  st.cache.set(over, out);
   return out;
 }
 
 /** Replace the Nexo `<item_id>` placeholder with the item key in all strings. */
-function substitutePlaceholders(value: unknown, itemId: string, depth = 0): unknown {
+function substitutePlaceholders(
+  value: unknown,
+  itemId: string,
+  depth = 0,
+  state?: { cache: WeakMap<object, unknown>; visits: number },
+): unknown {
   if (typeof value === "string") return value.replace(/<item_id>/g, itemId);
-  if (depth > 32) return value; // cyclic alias guard
-  if (Array.isArray(value)) return value.map((v) => substitutePlaceholders(v, itemId, depth + 1));
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      Object.defineProperty(out, k, {
-        value: substitutePlaceholders(v, itemId, depth + 1),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
+  if (value === null || typeof value !== "object") return value;
+  const st = state ?? { cache: new WeakMap<object, unknown>(), visits: 0 };
+  // Alias DAG: a shared node substituted once and reused (R2-10), rather than
+  // re-walked once per path (2^depth for a diamond chain of anchors).
+  if (st.cache.has(value)) return st.cache.get(value);
+  st.visits++;
+  if (depth > 32 || st.visits > MAX_YAML_VISITS) {
+    st.cache.set(value, value);
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const out = value.map((v) => substitutePlaceholders(v, itemId, depth + 1, st));
+    st.cache.set(value, out);
     return out;
   }
-  return value;
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    Object.defineProperty(out, k, {
+      value: substitutePlaceholders(v, itemId, depth + 1, st),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  st.cache.set(value, out);
+  return out;
 }
 
 function parseOne(

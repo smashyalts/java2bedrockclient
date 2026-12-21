@@ -4,6 +4,9 @@ import { type BbModel, extractTextures } from "./bbmodel.js";
 import { bbmodelToGeometry } from "./bbmodelGeometry.js";
 import { bbmodelToAnimations } from "./bbmodelAnimation.js";
 import { avoidWindowsDeviceName } from "../util/own.js";
+import { fitPathName } from "../util/packPath.js";
+import { fastHashString } from "../util/hash.js";
+import { makeUnique } from "../util/unique.js";
 
 /**
  * Scan an uploaded bundle for Blockbench `.bbmodel` files (ModelEngine /
@@ -27,8 +30,8 @@ export interface ModelEngineResult {
 
 /**
  * Mirrors the extension's `ModelConfig` (its `@SerializedName` values). GSON
- * silently ignores keys it has no field for, so a wrong name doesn't fail — the
- * option just never takes effect.
+ * silently ignores keys it has no field for, so a wrong name doesn't fail —
+ * the option just never takes effect.
  */
 interface ModelConfig {
   per_texture_uv_size: Record<string, [number, number]>;
@@ -36,6 +39,11 @@ interface ModelConfig {
   anim_textures: Record<string, { fps: number; frames: number }>;
   binding_bones?: Record<string, string[]>;
 }
+
+/** Sanitised model ids are capped to this many characters (see fitModelId). */
+const MAX_MODEL_ID_CHARS = 40;
+/** Total files one conversion's `modelengine_input.zip` may contain. */
+const MAX_MODELENGINE_FILES = 16_384;
 
 /**
  * Scan one or more uploaded bundles (the main pack VFS plus any plugin config
@@ -65,21 +73,21 @@ function scanVfs(
   for (const path of vfs.list({ suffix: ".bbmodel" })) {
     if (seenSourcePaths.has(path)) continue;
     seenSourcePaths.add(path);
-    const text = vfs.readText(path);
-    if (text === undefined) continue;
-    const model = parseLenientJson<BbModel>(text);
-    if (model === undefined || typeof model !== "object" || Array.isArray(model)) {
-      result.failed.push({ source: path, reason: "unparseable .bbmodel JSON" });
-      continue;
-    }
-    const modelId = uniqueModelId(sanitizeId(model.name ?? baseName(path)));
-    // Per-model isolation: a malformed blueprint (wrong field types, absurd
-    // shapes) used to throw out of buildModelEngineInput, which runs outside
-    // the stage loop — the whole API request/browser conversion failed after
-    // every stage had already run (R-34). Files are staged in `pending` so a
-    // failure leaves no half-written model behind.
+    // Per-model isolation covers EVERYTHING below, including the JSON parse
+    // and the sanitised id: a non-string `name`, deeply nested JSON or an
+    // absurdly long name used to throw out of buildModelEngineInput (which
+    // runs outside the stage loop) and fail the whole conversion (R2-14).
     const pending = new Map<string, Uint8Array>();
     try {
+      const text = vfs.readText(path);
+      if (text === undefined) continue;
+      const model = parseLenientJson<BbModel>(text);
+      if (model === undefined || typeof model !== "object" || Array.isArray(model)) {
+        result.failed.push({ source: path, reason: "unparseable .bbmodel JSON" });
+        continue;
+      }
+      const rawName = typeof model.name === "string" && model.name.length > 0 ? model.name : baseName(path);
+      const modelId = uniqueModelId(fitModelId(sanitizeId(rawName)));
       const identifier = `geometry.${modelId}`;
       const notes: string[] = [];
       const { geometry, boneNames, boneTextures } = bbmodelToGeometry(model, identifier, notes);
@@ -96,18 +104,19 @@ function scanVfs(
       // Names come from the blueprint and are only sanitized, so "Body.png" and
       // "body" both land on "body" — one file silently overwriting the other and
       // both collapsing into a single config entry. Uniquify like model ids and
-      // bone names already do.
+      // bone names already do, then fit the path budget (R2-14).
       const usedTextureNames = new Set<string>();
       const uniqueTextureName = makeUnique(usedTextureNames);
-      for (const tex of textures) tex.name = uniqueTextureName(tex.name);
+      const textureBudget = `input/${modelId}/.png`.length;
+      for (const tex of textures) tex.name = fitPathName(uniqueTextureName(tex.name), textureBudget);
       /** bbmodel texture index → extracted texture (the list is compacted). */
       const byIndex = new Map(textures.map((t) => [t.index, t]));
       // Null-prototype records: a texture named "constructor" must not resolve
       // to Object.prototype's constructor (and crash on .push).
       const perTextureUvSize = Object.create(null) as Record<string, [number, number]>;
       const animTextures = Object.create(null) as Record<string, { fps: number; frames: number }>;
-      const resW = model.resolution?.width && model.resolution.width > 0 ? model.resolution.width : 16;
-      const resH = model.resolution?.height && model.resolution.height > 0 ? model.resolution.height : 16;
+      const resW = finitePositive(model.resolution?.width, 16);
+      const resH = finitePositive(model.resolution?.height, 16);
       for (const tex of textures) {
         pending.set(`${dir}/${tex.name}.png`, tex.bytes);
         // UVs are authored in the model's resolution space; tell the extension so
@@ -116,9 +125,11 @@ function scanVfs(
         if (tex.animated) {
           // Blockbench animated textures are a vertical strip of square frames,
           // with frame_time in ticks — the extension wants frames per second and
-          // a frame count instead.
-          const frames = tex.width > 0 ? Math.max(1, Math.floor(tex.height / tex.width)) : 1;
-          animTextures[tex.name] = { fps: 20 / Math.max(1, tex.frameTime), frames };
+          // a frame count instead. Clamp both so hostile blueprint numbers
+          // cannot ask the extension for a billion frames.
+          const frames = Math.min(1024, Math.max(1, Math.floor(tex.height / Math.max(1, tex.width))));
+          const frameTime = Number.isFinite(tex.frameTime) && tex.frameTime > 0 ? tex.frameTime : 1;
+          animTextures[tex.name] = { fps: 20 / frameTime, frames };
         }
       }
 
@@ -146,6 +157,13 @@ function scanVfs(
       if (animations !== undefined) {
         pending.set(`${dir}/${modelId}.animation.json`, encoder.encode(JSON.stringify(animations)));
       }
+      if (result.files.size + pending.size > MAX_MODELENGINE_FILES) {
+        result.failed.push({
+          source: path,
+          reason: `ModelEngine output limit (${MAX_MODELENGINE_FILES} files) reached — model skipped`,
+        });
+        continue;
+      }
       for (const [file, bytes] of pending) result.files.set(file, bytes);
       if (notes.length > 0) result.approximations.push({ source: path, notes });
 
@@ -159,6 +177,10 @@ function scanVfs(
       result.failed.push({ source: path, reason: err instanceof Error ? err.message : String(err) });
     }
   }
+}
+
+function finitePositive(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
 
 function baseName(path: string): string {
@@ -177,22 +199,14 @@ function sanitizeId(name: string): string {
 }
 
 /**
- * Allocator for names that must stay unique inside one `used` set. Remembers
- * the next suffix per base so N identical names cost O(N) total rather than
- * re-scanning from "_2" for every one of them (quadratic on a hostile file
- * with tens of thousands of duplicate names).
+ * Cap a sanitised id so `input/<id>/<id>.animation.json` stays inside the
+ * 79-character Bedrock path budget (id is used twice, so ≤40 chars) and never
+ * trips the 4096-byte member-name limit in VirtualFs (R2-14). Long ids keep a
+ * readable head plus a 16-hex hash of the full id.
  */
-function makeUnique(used: Set<string>): (base: string) => string {
-  const next = new Map<string, number>();
-  return (base: string): string => {
-    let candidate = base;
-    if (used.has(candidate)) {
-      let i = next.get(base) ?? 2;
-      while (used.has(`${base}_${i}`)) i++;
-      candidate = `${base}_${i}`;
-      next.set(base, i + 1);
-    }
-    used.add(candidate);
-    return candidate;
-  };
+function fitModelId(id: string): string {
+  if (id.length <= MAX_MODEL_ID_CHARS) return id;
+  const hash = fastHashString(id).slice(0, 16);
+  const head = id.slice(0, MAX_MODEL_ID_CHARS - hash.length - 1).replace(/_+$/, "");
+  return `${head}_${hash}`;
 }

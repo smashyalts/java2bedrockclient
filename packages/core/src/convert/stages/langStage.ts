@@ -29,8 +29,17 @@ export const langStage: PipelineStage = {
         const bedrockCode = toBedrockLocale(code);
         const map = locales.get(bedrockCode) ?? new Map<string, string>();
         let remapped = 0;
+        let skippedKeys = 0;
         for (const [key, value] of Object.entries(entries)) {
           if (typeof value !== "string") continue;
+          // A .lang entry is `key=value` per line: a key containing control
+          // characters or `=` would end the line and inject fabricated entries
+          // (R2-18). Drop it and say so.
+          // eslint-disable-next-line no-control-regex
+          if (/[\x00-\x1f\x7f=]/.test(key)) {
+            skippedKeys++;
+            continue;
+          }
           map.set(key, value);
           if (Object.hasOwn(VANILLA_LANG_KEYS, key)) {
             const target = VANILLA_LANG_KEYS[key]!;
@@ -45,6 +54,13 @@ export const langStage: PipelineStage = {
           `texts/${bedrockCode}.lang`,
           ...(remapped > 0 ? [`${remapped} vanilla key(s) also written under their Bedrock key`] : []),
         ]);
+        if (skippedKeys > 0) {
+          ctx.report.approximated(
+            "lang",
+            path,
+            `${skippedKeys} translation key(s) containing control characters or "=" skipped — they cannot be represented in .lang format`,
+          );
+        }
       }
     }
 
@@ -61,7 +77,9 @@ export const langStage: PipelineStage = {
           // sequence \n. NOT "%1": that is a positional parameter reference, so
           // the client would substitute an argument in place of the line break
           // (and reuse the same one when a converted %1$s is already present).
-          .replace(/\r?\n/g, "\\n");
+          .replace(/\r?\n/g, "\\n")
+          // A lone CR is a line break to some parsers; escape it too.
+          .replace(/\r/g, "\\n");
         lines.push(`${key}=${converted}`);
       }
       ctx.bedrock.writeText(`texts/${code}.lang`, lines.join("\n") + "\n");

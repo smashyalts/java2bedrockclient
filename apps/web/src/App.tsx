@@ -13,6 +13,10 @@ type Phase =
   | { kind: "done"; result: ConvertResult; fileName: string; packName: string }
   | { kind: "error"; message: string };
 
+/** Plugin config / datapack zip limits (mirrors the API multipart limits). */
+const MAX_CONFIG_FILES = 16;
+const MAX_CONFIG_FILE_SIZE = 256 * 1024 * 1024;
+
 export function App() {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [attachableMaterial, setAttachableMaterial] = useState("entity_alphatest_one_sided");
@@ -24,6 +28,7 @@ export function App() {
   const [oxipngLevel, setOxipngLevel] = useState(4);
   const [showOptions, setShowOptions] = useState(false);
   const [configZips, setConfigZips] = useState<{ name: string; bytes: Uint8Array }[]>([]);
+  const [configError, setConfigError] = useState<string | null>(null);
   // The pack is staged on drop, not converted — the user adds config zips and
   // tweaks options first, then presses Convert.
   const [packFiles, setPackFiles] = useState<File[]>([]);
@@ -216,13 +221,24 @@ export function App() {
                 style={{ ...inputStyle, padding: 6 }}
                 onChange={async (e) => {
                   const files = [...(e.target.files ?? [])];
+                  // Cap count and per-file size BEFORE reading into memory: the
+                  // file input had no limit at all (R2-05 note).
+                  const tooBig = files.filter((f) => f.size > MAX_CONFIG_FILE_SIZE);
+                  const accepted = files.filter((f) => f.size <= MAX_CONFIG_FILE_SIZE).slice(0, MAX_CONFIG_FILES);
+                  const skipped = files.length - accepted.length;
+                  setConfigError(
+                    skipped > 0
+                      ? `Skipped ${skipped} file(s) — limits: ${MAX_CONFIG_FILES} zips, ${MAX_CONFIG_FILE_SIZE / (1024 * 1024)} MB each`
+                      : null,
+                  );
                   const loaded = await Promise.all(
-                    files.map(async (file) => ({
+                    accepted.map(async (file) => ({
                       name: file.name,
                       bytes: new Uint8Array(await file.arrayBuffer()),
                     })),
                   );
                   setConfigZips(loaded);
+                  if (tooBig.length > 0 && skipped === 0) setConfigError("file too large");
                 }}
               />
             </label>
@@ -230,6 +246,9 @@ export function App() {
               <span style={{ color: "var(--accent)", fontSize: 13 }}>
                 ✓ {configZips.map((c) => c.name).join(", ")} loaded
               </span>
+            )}
+            {configError !== null && (
+              <span style={{ color: "var(--danger, #c0392b)", fontSize: 13 }}>⚠ {configError}</span>
             )}
           </div>
 

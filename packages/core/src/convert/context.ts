@@ -3,6 +3,7 @@ import type { VirtualFs } from "../io/vfs.js";
 import type { ConversionReport } from "../report/report.js";
 import type { Timings } from "../report/timings.js";
 import type { RgbaImage } from "../image/png.js";
+import type { TextureCache } from "../image/textureCache.js";
 import type { FurnitureTransform } from "../java/configShared.js";
 
 export interface ConvertOptions {
@@ -194,7 +195,7 @@ export interface ConversionContext {
    * Shared decoded-texture cache keyed by Java VFS path. Avoids re-decoding
    * the same PNG across the items, blocks, geometry, and optimize stages.
    */
-  textureCache: Map<string, RgbaImage | undefined>;
+  textureCache: TextureCache;
   /**
    * Java texture paths loaded by the geometry stage — used by the flipbook
    * stage to suppress false "skipped" reports for animations that are already

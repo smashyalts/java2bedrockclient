@@ -1,11 +1,6 @@
 /// <reference lib="webworker" />
 import { expose } from "comlink";
-import {
-  convertPack,
-  parseOraxenConfigZips,
-  type ConvertOptions,
-  type ConvertResult,
-} from "@geyser-converter/core";
+import { convertPack, type ConvertOptions, type ConvertResult } from "@geyser-converter/core";
 import { createEncodePool } from "./encodePool.js";
 import { createZopfliPool, poolSize } from "./zopfliPool.js";
 
@@ -34,36 +29,14 @@ const api: WorkerApi = {
     let hintCount: number | undefined;
     if (configZips !== undefined && configZips.length > 0) {
       onProgress("reading plugin configs", 0, 1);
-      // Config zips are optional, so a bad one must not kill the run. The
-      // parsers call readZipDetailed with no guard, which throws on a truncated
-      // or mis-named archive — previously taking down a conversion whose actual
-      // resource pack was fine, with an error that named neither the file nor
-      // the fact that it was the optional input.
-      let hints;
-      try {
-        hints = parseOraxenConfigZips(configZips);
-      } catch (err) {
-        throw new Error(
-          `A plugin config / datapack zip could not be read (${err instanceof Error ? err.message : String(err)}). ` +
-            `Remove it and convert again — the resource pack itself is unaffected.`,
-        );
-      }
+      // The pipeline parses plugin config zips once (hints + ModelEngine
+      // blueprint scan) and reports unreadable zips with the same friendly
+      // message. Copy the bytes: the caller transfers `zipBytes` below.
       options = {
         ...options,
-        baseItemHints: hints.baseItems,
-        displayNameHints: hints.displayNames,
-        equippableHints: hints.equippables,
-        cmdItemKeys: hints.cmdKeys,
-        colorHints: hints.colors,
-        backpackItems: hints.backpacks,
-        furnitureItems: hints.furniture,
-        furnitureTransforms: hints.furnitureTransforms,
-        configZipProvided: true,
-        // Scanned for .bbmodel ModelEngine blueprints (kept raw; hints above are
-        // the parsed form). Copy so the transfer of `bytes` below can't neuter them.
         pluginConfigZips: configZips.map((z) => z.slice()),
+        configZipProvided: true,
       };
-      hintCount = hints.items;
     }
     // Parallelize the geometry stage's PNG encoding (the conversion hotspot)
     // across a worker pool; workers spawn lazily so small packs pay nothing.
@@ -85,6 +58,7 @@ const api: WorkerApi = {
       const result = await convertPack(zipBytes, options, (stage, done, total) => {
         onProgress(stage, done, total);
       });
+      hintCount = result.hintCount;
       return { ...result, hintCount };
     } finally {
       pool?.dispose();

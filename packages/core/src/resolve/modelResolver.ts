@@ -117,10 +117,16 @@ function resolveModelUncached(pack: JavaPack, id: string): ResolvedModel | undef
     }
   }
 
-  // Display: merge, child wins per context.
+  // Display: merge, child wins per context. defineProperty keeps a JSON
+  // "__proto__" key as an own data property instead of invoking the setter
+  // and silently dropping it (R2-25).
   const display: ResolvedModel["display"] = {};
   for (let i = models.length - 1; i >= 0; i--) {
-    Object.assign(display, models[i]!.display ?? {});
+    const source = models[i]!.display;
+    if (source === null || typeof source !== "object") continue;
+    for (const [k, v] of Object.entries(source)) {
+      Object.defineProperty(display, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
   }
 
   let kind: ModelKind = "unknown";
@@ -160,36 +166,47 @@ export function resolveTextureRef(textures: Record<string, string>, ref: string)
 
 /**
  * Resolve "#name" indirections inside a texture map, in place. Memoised with
- * path compression: a map that is one long "#" chain used to be walked from
- * scratch for every key (O(n²) on a model an attacker controls).
+ * path compression AND iterative: a 20k-link "#" chain threw RangeError from
+ * recursion and lost the whole geometry/items stage (R2-26).
  */
 function resolveTextureRefs(textures: Record<string, string>): void {
   const memo = new Map<string, string | undefined>();
-  const resolveKey = (key: string, visiting: Set<string>): string | undefined => {
+  const resolveKey = (key: string): string | undefined => {
     if (memo.has(key)) return memo.get(key);
-    if (visiting.has(key)) {
-      memo.set(key, undefined);
-      return undefined;
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let cur = key;
+    let result: string | undefined;
+    for (;;) {
+      if (memo.has(cur)) {
+        result = memo.get(cur);
+        break;
+      }
+      if (seen.has(cur)) {
+        result = undefined; // cycle
+        break;
+      }
+      const raw = Object.hasOwn(textures, cur) ? textures[cur] : undefined;
+      if (raw === undefined) {
+        memo.set(cur, undefined);
+        result = undefined;
+        break;
+      }
+      if (!raw.startsWith("#")) {
+        memo.set(cur, raw);
+        result = raw;
+        break;
+      }
+      seen.add(cur);
+      chain.push(cur);
+      cur = raw.slice(1);
     }
-    const raw = Object.hasOwn(textures, key) ? textures[key] : undefined;
-    if (raw === undefined) {
-      memo.set(key, undefined);
-      return undefined;
-    }
-    let out: string | undefined;
-    if (raw.startsWith("#")) {
-      visiting.add(key);
-      const targetKey = raw.slice(1);
-      out = Object.hasOwn(textures, targetKey) ? resolveKey(targetKey, visiting) : undefined;
-      visiting.delete(key);
-    } else {
-      out = raw;
-    }
-    memo.set(key, out);
-    return out;
+    for (const link of chain) memo.set(link, result);
+    memo.set(key, result);
+    return result;
   };
   for (const key of Object.keys(textures)) {
-    const resolved = resolveKey(key, new Set());
+    const resolved = resolveKey(key);
     if (resolved !== undefined) textures[key] = resolved;
   }
 }

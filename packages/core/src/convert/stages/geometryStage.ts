@@ -68,6 +68,14 @@ function blendImages(a: RgbaImage, b: RgbaImage, t: number): RgbaImage {
  */
 const MAX_TIMELINE_TICKS = 600;
 
+/**
+ * Pixel budget for interpolated flipbook frames. `entries` (≤4096) and ticks
+ * (≤1000 each) bound the COUNT; without a pixel bound one 1024×2048 strip with
+ * two 1000-tick entries materialised ~2000 full RGBA frames (2.8 GB RSS from a
+ * 1 KB upload, R2-02). 32 Mpx ≈ 128 MB of frame buffers.
+ */
+const MAX_INTERPOLATED_PIXELS = 32 * 1024 * 1024;
+
 function gcd(a: number, b: number): number {
   while (b !== 0) [a, b] = [b, a % b];
   return a;
@@ -96,15 +104,34 @@ function lcm(a: number, b: number): number {
  * split once. Downstream never mutates the returned frames (atlas blit copies
  * pixels out), so sharing them is safe.
  */
+interface StageTextureCache {
+  map: Map<string, LoadedTexture | undefined>;
+  /** Decoded pixels retained by this stage-local cache. */
+  pixels: number;
+}
+
+/** Stage-local frame cache budget: 32 Mpx (~128 MB) across all cached strips. */
+const STAGE_TEXTURE_CACHE_PIXELS = 32 * 1024 * 1024;
+
 function loadTexture(
   ctx: ConversionContext,
   textureId: string,
-  cache: Map<string, LoadedTexture | undefined>,
+  cache: StageTextureCache,
 ): LoadedTexture | undefined {
-  const cached = cache.get(textureId);
-  if (cached !== undefined || cache.has(textureId)) return cached;
+  const cached = cache.map.get(textureId);
+  if (cached !== undefined || cache.map.has(textureId)) return cached;
   const result = loadTextureUncached(ctx, textureId);
-  cache.set(textureId, result);
+  // Budgeted cache: without a cap every distinct animated strip stayed
+  // resident for the whole stage, on top of the shared decode cache (R2-04).
+  const pixels = result === undefined ? 0 : result.frames.reduce((n, f) => n + f.width * f.height, 0);
+  if (pixels > 0 && cache.pixels + pixels > STAGE_TEXTURE_CACHE_PIXELS) {
+    cache.map.clear();
+    cache.pixels = 0;
+  }
+  if (pixels <= STAGE_TEXTURE_CACHE_PIXELS) {
+    cache.map.set(textureId, result);
+    cache.pixels += pixels;
+  }
   return result;
 }
 
@@ -144,19 +171,34 @@ function loadTextureUncached(ctx: ConversionContext, textureId: string): LoadedT
   if (entries.length === 0) return { frames: strip, frametime: baseTime };
 
   // Interpolated animation: Java cross-fades between frames every tick, so
-  // resample the whole cycle on a 1-tick grid with per-tick blends. (Frame
-  // dedupe + the frame-cap option keep pack size in check.)
+  // resample the whole cycle on a 1-tick grid with per-tick blends. Frame count
+  // AND total frame pixels are budgeted: every non-key frame is a fresh RGBA
+  // allocation, so the budget caps `frames × framePixels` at 32 Mpx (R2-02).
   if (meta.animation.interpolate === true) {
+    const framePixels = Math.max(1, image.width * frameH);
+    const maxFrames = Math.max(1, Math.min(MAX_MCMA_FRAMES, Math.floor(MAX_INTERPOLATED_PIXELS / framePixels)));
     const frames: RgbaImage[] = [];
-    for (let i = 0; i < entries.length && frames.length < MAX_MCMA_FRAMES; i++) {
+    let truncated = false;
+    outer: for (let i = 0; i < entries.length; i++) {
       const cur = strip[Math.min(entries[i]!.index, strip.length - 1)]!;
       const next = strip[Math.min(entries[(i + 1) % entries.length]!.index, strip.length - 1)]!;
-      for (let s = 0; s < entries[i]!.ticks && frames.length < MAX_MCMA_FRAMES; s++) {
+      for (let s = 0; s < entries[i]!.ticks; s++) {
+        if (frames.length >= maxFrames) {
+          truncated = true;
+          break outer;
+        }
         const t = s / entries[i]!.ticks;
         frames.push(t === 0 ? cur : blendImages(cur, next, t));
       }
     }
-    return { frames, frametime: 1 };
+    if (truncated) {
+      ctx.report.approximated(
+        "items-3d",
+        textureId,
+        `interpolated animation truncated to ${frames.length} frame(s) — ${framePixels}px per frame exceeds the animation pixel budget`,
+      );
+    }
+    return { frames: frames.length > 0 ? frames : strip, frametime: 1 };
   }
 
   // Uniform tick grid: gcd of all durations; repeat frames to their length.
@@ -195,9 +237,9 @@ const MAX_MCMA_FRAMES = 4096;
  * writes is found by the identifier inside it, so those get {@link fitFilePath}
  * at the write instead of dragging the name down to their longer templates.
  *
- * `_f99` is the widest animation-frame suffix a timeline realistically reaches.
+ * `_f1999` covers the hard timeline cap (2000 slots, index 0..1999).
  */
-const ATLAS_TEXTURE_RESERVED = "textures/geyser_custom/atlases/_f99.png".length;
+const ATLAS_TEXTURE_RESERVED = "textures/geyser_custom/atlases/_f1999.png".length;
 
 /** Attachable file for a bedrock identifier; Bedrock reads the id inside, so the name only has to be unique. */
 function attachablePath(identifier: string): string {
@@ -225,14 +267,14 @@ export const geometryStage: PipelineStage = {
     // and flushed once — in parallel across the injected worker pool when present.
     const encodeJobs: EncodeJob[] = [];
     // Decode each source texture once, even when many models share it.
-    const textureCache = new Map<string, LoadedTexture | undefined>();
+    const textureCache: StageTextureCache = { map: new Map(), pixels: 0 };
     // Read sprites.json once instead of re-parsing it per model.
     const spritesJson = ctx.java.readJson<Record<string, string>>("sprites.json") ?? {};
 
-    // Flush whenever the queued RGBA passes a pixel budget instead of only at
-    // the end. Holding every atlas until one final flush kept all of them
-    // resident at once — 1.6 GB of RGBA on a large animated pack — while a
-    // batch of this size still gives the worker pool plenty to spread.
+    // Flush whenever the queued RGBA passes a pixel budget. convertModel calls
+    // `enqueue` for every atlas/icon, which awaits a flush mid-model when the
+    // budget is crossed — the old code checked only AFTER a whole model, so one
+    // animated model could queue 600 atlases before any flush (R2-03).
     const encoder = ctx.options.pngEncoder;
     let queuedPixels = 0;
     const flush = async (): Promise<void> => {
@@ -245,35 +287,35 @@ export const geometryStage: PipelineStage = {
         for (const j of jobs) ctx.bedrock.write(j.path, encodePng(j.image));
       }
     };
+    const enqueue = async (job: EncodeJob): Promise<void> => {
+      encodeJobs.push(job);
+      queuedPixels += job.image.width * job.image.height;
+      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
+    };
 
     let done = 0;
     for (const [modelId, group] of byModel) {
       done++;
       ctx.progress("items-3d", done, byModel.size);
-      const queuedBefore = encodeJobs.length;
       try {
-        convertModel(ctx, modelId, group, atlasCache, encodeJobs, textureCache, spritesJson);
+        await convertModel(ctx, modelId, group, atlasCache, enqueue, textureCache, spritesJson);
       } catch (err) {
         ctx.report.error("items-3d", modelId, err instanceof Error ? err.message : String(err));
       }
-      for (let i = queuedBefore; i < encodeJobs.length; i++) {
-        queuedPixels += encodeJobs[i]!.image.width * encodeJobs[i]!.image.height;
-      }
-      if (queuedPixels >= ENCODE_FLUSH_PIXELS) await flush();
     }
     await flush();
   },
 };
 
-function convertModel(
+async function convertModel(
   ctx: ConversionContext,
   modelId: string,
   group: PendingGeometry[],
   atlasCache: Map<string, string>,
-  encodeJobs: EncodeJob[],
-  textureCache: Map<string, LoadedTexture | undefined>,
+  enqueue: (job: EncodeJob) => Promise<void>,
+  textureCache: StageTextureCache,
   spritesJson: Record<string, string>,
-): void {
+): Promise<void> {
   const resolved = group[0]!.resolved;
   const elements = resolved.elements ?? [];
 
@@ -393,7 +435,7 @@ function convertModel(
     } else {
       const path =
         f === 0 ? `textures/geyser_custom/atlases/${name}` : `textures/geyser_custom/atlases/${name}_f${f}`;
-      encodeJobs.push({ path: path + ".png", image: frameAtlas.image });
+      await enqueue({ path: path + ".png", image: frameAtlas.image });
       atlasCache.set(hash, path);
       selectionCache.set(selKey, path);
       framePaths.push(path);
@@ -471,7 +513,7 @@ function convertModel(
   }
 
   // 7. Icon: sprites.json override → isometric software render of the model.
-  const iconKey = pickIcon(ctx, modelId, name, resolved, images, encodeJobs, spritesJson);
+  const iconKey = await pickIcon(ctx, modelId, name, resolved, images, enqueue, spritesJson);
 
   // 8. Register a mapping entry per variant, and an attachable per unique
   // bedrock identifier (definitions may get item-model based identifiers, so
@@ -677,16 +719,21 @@ function cmdOf(variant: PendingGeometry["variant"]): number | undefined {
   return p !== undefined && "threshold" in p ? p.threshold : undefined;
 }
 
-function pickIcon(
+async function pickIcon(
   ctx: ConversionContext,
   modelId: string,
   name: string,
   resolved: ResolvedModel,
   images: Map<string, RgbaImage>,
-  encodeJobs: EncodeJob[],
+  enqueue: (job: EncodeJob) => Promise<void>,
   spritesJson: Record<string, string>,
-): string {
-  const iconKey = `${name}_icon`;
+): Promise<string> {
+  // Allocate the item_texture key from the same "icon" registry the 2D item
+  // stage uses: the old `${name}_icon` key could equal a 2D icon's key (a model
+  // id like "foo_icon") and the 3D model then silently reused the 2D icon
+  // (R2-17). The seed keeps the historical `<name>_icon` spelling so existing
+  // packs keep their texture names; the shared registry disambiguates clashes.
+  const iconKey = uniqueGeneratedName(ctx.generatedNames, "icon", `${name}_icon`, 0);
   if (ctx.itemTextures.has(iconKey)) return iconKey;
   const path = `textures/geyser_custom/icons/${name}`;
 
@@ -697,8 +744,8 @@ function pickIcon(
   const override = own(spritesJson, modelId);
   let image: RgbaImage | undefined;
   if (override !== undefined) {
-    const bytes = ctx.java.read(ctx.java.assetPath("textures", override, ".png"));
-    image = bytes !== undefined ? decodePng(bytes) : undefined;
+    const texPath = ctx.java.assetPath("textures", override, ".png");
+    image = decodeCached(ctx.java.read.bind(ctx.java), texPath, ctx.textureCache);
   }
 
   if (image === undefined) {
@@ -720,7 +767,7 @@ function pickIcon(
   }
 
   alphaBleed(image);
-  encodeJobs.push({ path: path + ".png", image });
+  await enqueue({ path: path + ".png", image });
   ctx.itemTextures.set(iconKey, { textures: path });
   return iconKey;
 }

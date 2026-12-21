@@ -1,5 +1,6 @@
 import type { BbModel, BbElement, BbGroup, BbFaceName } from "./bbmodel.js";
 import { isCube } from "./bbmodel.js";
+import { makeUnique } from "../util/unique.js";
 
 /**
  * Convert a bbmodel to a Bedrock entity geometry (`minecraft:geometry`).
@@ -85,6 +86,7 @@ export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: st
 
   const bones: BedrockBone[] = [];
   const usedNames = new Set<string>();
+  const uniqueBoneName = makeUnique(usedNames);
   const boneNames = new Map<string, string>();
   const boneTextures = new Map<string, Set<number>>();
   let minY = 0;
@@ -92,7 +94,7 @@ export function bbmodelToGeometry(model: BbModel, identifier: string, notes?: st
   let maxHoriz = 4;
 
   const walk = (node: BbGroup, parentName: string | undefined): void => {
-    const boneName = uniqueBone(node.name, node.uuid, usedNames);
+    const boneName = uniqueBone(node.name, node.uuid, uniqueBoneName);
     boneNames.set(node.uuid, boneName);
     const pivot = mirror(node.origin ?? [0, 0, 0]);
     const bone: BedrockBone = { name: boneName, pivot };
@@ -211,15 +213,12 @@ function elementToCube(el: BbElement, resW: number, resH: number): BedrockCube |
   return cube;
 }
 
-/** Sanitize a bone name and guarantee uniqueness within the geometry. */
-function uniqueBone(name: string | undefined, uuid: string, used: Set<string>): string {
+/** Sanitize a bone name and guarantee uniqueness within the geometry (O(N)). */
+function uniqueBone(name: string | undefined, uuid: string, unique: (base: string) => string): string {
   const base =
     (name ?? "bone")
       .toLowerCase()
       .replace(/[^a-z0-9_]+/g, "_")
       .replace(/^_+|_+$/g, "") || `bone_${uuid.slice(0, 8)}`;
-  let candidate = base;
-  for (let i = 2; used.has(candidate); i++) candidate = `${base}_${i}`;
-  used.add(candidate);
-  return candidate;
+  return unique(base);
 }

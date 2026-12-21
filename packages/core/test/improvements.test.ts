@@ -183,10 +183,12 @@ describe("sounds.json merge semantics", () => {
       { name: "c", bytes: c },
     ]);
     const doc = JSON.parse(merged.vfs.readText("assets/x/sounds.json")!) as Record<string, { sounds: string[] }>;
-    // a + b both define hit → both sound lists survive, a first; c replaces.
-    expect(doc.hit!.sounds).toEqual(["c/hit"]);
+    // a + b both define hit → both sound lists survive, a first. c's
+    // replace:true only discards packs BELOW c (none), so c's sounds append.
+    expect(doc.hit!.sounds).toEqual(["a/hit", "b/hit", "c/hit"]);
     expect(doc.boom!.sounds).toEqual(["b/boom"]);
-    expect(doc.zap!.sounds).toEqual(["b/zap", "c/zap"]);
+    // b's replace:true is higher priority than c → c's zap sound is discarded.
+    expect(doc.zap!.sounds).toEqual(["b/zap"]);
   });
 
   it("keeps both packs' sounds when neither replaces", () => {

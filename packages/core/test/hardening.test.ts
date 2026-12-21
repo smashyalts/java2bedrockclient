@@ -404,7 +404,7 @@ describe("bbmodel hardening", () => {
   it("avoids Windows reserved device names for models and textures", () => {
     const vfs = new VirtualFs();
     vfs.writeText(
-      "models/CON.bbmodel",
+      "models/evil.bbmodel",
       JSON.stringify({
         name: "CON",
         resolution: { width: 16, height: 16 },

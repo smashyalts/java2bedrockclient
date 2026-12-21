@@ -19,10 +19,17 @@
  *
  *   GET /healthz → 200 "ok"
  *
- * Conversions run in a worker thread (R-02): one job cannot block `/healthz`
- * or other requests, memory is capped per worker, a bounded queue rejects
- * excess load with 503, and a per-job timeout terminates runaway conversions
- * with 504.
+ *   Conversions run in a pooled child process (R-02): one job cannot block
+ *   `/healthz` or other requests, memory is capped per worker, a bounded queue
+ *   rejects excess load with 503, and a per-job timeout terminates runaway
+ *   conversions with 504.
+ *
+ *   Requests are only accepted for an allowlisted Host (loopback by default,
+ *   plus HOST when specific and PUBLIC_HOST), a POST with an Origin header
+ *   must match CORS_ORIGIN, and /convert accepts only zip media types or
+ *   multipart/form-data — a random web page cannot drive a loopback instance
+ *   (R2-06). Total upload bytes are bounded per request and across in-flight
+ *   jobs (R2-05).
  */
 import http from "node:http";
 import { URL } from "node:url";
@@ -61,6 +68,44 @@ const WORKER_MEMORY_MB = intEnv("CONVERT_MEMORY_MB", 1536);
  * browser tools from that exact origin.
  */
 const CORS_ORIGIN = process.env.CORS_ORIGIN ?? "";
+/** Extra hostnames (comma-separated) this instance is reachable under (HOST=0.0.0.0). */
+const PUBLIC_HOST = process.env.PUBLIC_HOST ?? "";
+/** Total bytes allowed in flight (waiting + running jobs) in the parent process. */
+const MAX_INFLIGHT_BYTES = intEnv("CONVERT_MAX_INFLIGHT_BYTES", 2 * 1024 * 1024 * 1024);
+/** Media types accepted for a raw (non-multipart) /convert body. */
+const RAW_ZIP_TYPES = new Set(["application/zip", "application/x-zip-compressed", "application/octet-stream"]);
+
+/** Hostname part of a Host header, lowercased, without port or IPv6 brackets. */
+function hostnameOf(hostHeader: string): string | undefined {
+  const s = hostHeader.trim().toLowerCase();
+  if (s === "") return undefined;
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return end === -1 ? undefined : s.slice(1, end);
+  }
+  const colon = s.indexOf(":");
+  return colon === -1 ? s : s.slice(0, colon);
+}
+
+/**
+ * Hostnames this instance answers to. Loopback always; a specific HOST binds
+ * under its own name too; HOST=0.0.0.0 / :: (deliberately exposed) needs
+ * PUBLIC_HOST so DNS rebinding cannot bypass the allowlist by Host header.
+ */
+function buildAllowedHosts(host: string, publicHost: string): Set<string> {
+  const set = new Set(["localhost", "127.0.0.1", "::1"]);
+  const add = (h: string): void => {
+    const n = hostnameOf(h);
+    if (n !== undefined) set.add(n);
+  };
+  if (host !== "" && host !== "0.0.0.0" && host !== "::") add(host);
+  for (const part of publicHost.split(",")) if (part.trim() !== "") add(part.trim());
+  return set;
+}
+
+const ALLOWED_HOSTNAMES = buildAllowedHosts(HOST, PUBLIC_HOST);
+
+class UploadTooLargeError extends Error {}
 
 const USAGE = `GeyserConverter API
 POST /convert with the Java pack zip (application/zip body, or multipart fields "pack" + optional "config").
@@ -88,6 +133,7 @@ interface Job {
   packBytes: Uint8Array;
   configZips: Uint8Array[];
   options: Partial<ConvertOptions>;
+  bytes: number;
   resolve: (value: WorkerResponse) => void;
   reject: (reason: Error) => void;
 }
@@ -110,13 +156,36 @@ interface ChildSlot {
 class ConvertPool {
   private readonly waiting: Job[] = [];
   private readonly slots: ChildSlot[] = [];
+  private inflightBytes = 0;
 
-  submit(job: Omit<Job, "resolve" | "reject">): Promise<WorkerResponse> {
+  submit(job: Omit<Job, "resolve" | "reject" | "bytes">): Promise<WorkerResponse> {
     if (this.waiting.length >= QUEUE_MAX) {
       return Promise.reject(new QueueFullError("conversion queue is full — try again later"));
     }
+    const bytes = job.packBytes.length + job.configZips.reduce((n, z) => n + z.length, 0);
+    if (this.inflightBytes + bytes > MAX_INFLIGHT_BYTES) {
+      return Promise.reject(new QueueFullError("server is holding too many queued uploads — try again later"));
+    }
+    this.inflightBytes += bytes;
     return new Promise<WorkerResponse>((resolve, reject) => {
-      this.waiting.push({ ...job, resolve, reject });
+      let released = false;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        this.inflightBytes -= bytes;
+      };
+      this.waiting.push({
+        ...job,
+        bytes,
+        resolve: (value) => {
+          release();
+          resolve(value);
+        },
+        reject: (reason) => {
+          release();
+          reject(reason);
+        },
+      });
       this.pump();
     });
   }
@@ -234,19 +303,35 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   const url = new URL(req.url ?? "/", "http://localhost");
   const contentType = req.headers["content-type"] ?? "";
 
+  const mediaType = contentType.split(";")[0]!.trim().toLowerCase();
   let packBytes: Uint8Array | undefined;
   let configZips: Uint8Array[] = [];
 
   try {
-    if (contentType.startsWith("multipart/form-data")) {
+    if (mediaType === "multipart/form-data") {
       ({ packBytes, configZips } = await readMultipart(req));
-    } else {
+    } else if (RAW_ZIP_TYPES.has(mediaType)) {
+      // Reject a declared oversize body before reading a byte of it.
+      const declared = Number(req.headers["content-length"] ?? "NaN");
+      if (Number.isFinite(declared) && declared > MAX_UPLOAD) {
+        throw new UploadTooLargeError("upload too large");
+      }
       packBytes = await readBody(req);
+    } else {
+      res.writeHead(415, { "content-type": "text/plain" });
+      res.end("unsupported media type: POST /convert accepts application/zip or multipart/form-data");
+      return;
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    res.writeHead(message === "upload too large" ? 413 : 400, { "content-type": "text/plain" });
-    res.end(message);
+    const tooLarge = err instanceof UploadTooLargeError || message === "upload too large";
+    res.writeHead(tooLarge ? 413 : 400, {
+      "content-type": "text/plain",
+      ...(tooLarge ? { connection: "close" } : {}),
+    });
+    // Destroy only after the response is flushed, so a raw-body oversize gets
+    // a real 413 instead of ECONNRESET (R2-12).
+    res.end(message, tooLarge ? () => req.destroy() : undefined);
     return;
   }
   if (packBytes === undefined || packBytes.length === 0) {
@@ -315,15 +400,18 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   const encoder = new TextEncoder();
-  const bundle: Record<string, Uint8Array> = {
-    [`${packName}.mcpack`]: result.mcpack!,
+  // The .mcpack is already a zip: storing it uncompressed avoids a multi-second
+  // synchronous re-deflate of tens of MB on the event loop (2.1 s for 50 MB,
+  // R2-13). The small JSON/YAML members are deflated normally.
+  const bundle: Record<string, [Uint8Array, { level: 0 }] | Uint8Array> = {
+    [`${packName}.mcpack`]: [result.mcpack!, { level: 0 }],
     "report.json": encoder.encode(result.reportJson ?? "{}"),
   };
   if (result.geyserMappings) bundle["geyser_mappings.json"] = encoder.encode(result.geyserMappings);
   if (result.geyserBlockMappings) bundle["geyser_blocks.json"] = encoder.encode(result.geyserBlockMappings);
   if (result.displayEntityMappings) bundle["geyser_displayentity_mappings.yml"] = encoder.encode(result.displayEntityMappings);
   if (result.displayEntityConfig) bundle["geyserdisplayentity_config.yml"] = encoder.encode(result.displayEntityConfig);
-  if (result.modelEngineInput) bundle["modelengine_input.zip"] = result.modelEngineInput;
+  if (result.modelEngineInput) bundle["modelengine_input.zip"] = [result.modelEngineInput, { level: 0 }];
 
   const out = zipSync(bundle, { level: 6 });
   // Header values must be Latin-1: Node throws ERR_INVALID_CHAR on a snowman or
@@ -335,24 +423,36 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
     "content-disposition": `attachment; filename="${headerName}_bedrock.zip"`,
     "content-length": out.length,
   });
-  res.end(Buffer.from(out));
+  res.end(out);
 }
 
 function readBody(req: http.IncomingMessage): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let done = false;
     req.on("data", (chunk: Buffer) => {
+      if (done) return;
       total += chunk.length;
       if (total > MAX_UPLOAD) {
-        reject(new Error("upload too large"));
-        req.destroy();
+        done = true;
+        // Do NOT destroy the socket here: the caller writes a 413 and closes
+        // after the response flushes (R2-12). Pause so no more body is read.
+        req.pause();
+        reject(new UploadTooLargeError("upload too large"));
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (!done) resolve(new Uint8Array(Buffer.concat(chunks)));
+    });
+    req.on("error", (err) => {
+      if (!done) reject(err);
+    });
+    req.on("aborted", () => {
+      if (!done) reject(new Error("request aborted"));
+    });
   });
 }
 
@@ -374,6 +474,10 @@ function readMultipart(
     });
     const out: { packBytes?: Uint8Array; configZips: Uint8Array[] } = { configZips: [] };
     let settled = false;
+    // ONE byte budget across every part (pack + all config zips): Busboy's
+    // fileSize is per file, so 17 parts could otherwise buffer 17 × MAX_UPLOAD
+    // in the parent (R2-05).
+    let totalBytes = 0;
     const fail = (message: string): void => {
       if (settled) return;
       settled = true;
@@ -390,7 +494,15 @@ function readMultipart(
       stream.on("limit", () => {
         fail("upload too large");
       });
-      stream.on("data", (c: Buffer) => chunks.push(c));
+      stream.on("data", (c: Buffer) => {
+        if (settled) return;
+        totalBytes += c.length;
+        if (totalBytes > MAX_UPLOAD) {
+          fail("upload too large");
+          return;
+        }
+        chunks.push(c);
+      });
       stream.on("end", () => {
         if (settled) return;
         const bytes = new Uint8Array(Buffer.concat(chunks));
@@ -422,12 +534,29 @@ function readMultipart(
 }
 
 const server = http.createServer((req, res) => {
-  // CORS is opt-in (R-21): wildcard access let any web page drive a loopback
-  // API. Set CORS_ORIGIN to the exact origin that needs browser access.
-  if (CORS_ORIGIN !== "" && req.headers.origin === CORS_ORIGIN) {
+  // Host allowlist: loopback (plus specific HOST / PUBLIC_HOST). Blocks
+  // DNS-rebinding pages that reach a loopback API under their own hostname.
+  const hostName = hostnameOf(req.headers.host ?? "");
+  if (hostName === undefined || !ALLOWED_HOSTNAMES.has(hostName)) {
+    res.writeHead(403, { "content-type": "text/plain" });
+    res.end("host not allowed");
+    return;
+  }
+  // CORS is opt-in (R-21/R2-06): wildcard access let any web page drive a
+  // loopback API. Set CORS_ORIGIN to the exact origin that needs browser
+  // access; requests carrying any other Origin header are rejected outright
+  // (CORS only hides responses — the conversion itself would still run).
+  const origin = req.headers.origin;
+  if (origin !== undefined && origin !== CORS_ORIGIN) {
+    res.writeHead(403, { "content-type": "text/plain" });
+    res.end("origin not allowed");
+    return;
+  }
+  if (CORS_ORIGIN !== "" && origin === CORS_ORIGIN) {
     res.setHeader("access-control-allow-origin", CORS_ORIGIN);
     res.setHeader("access-control-allow-methods", "POST, GET, OPTIONS");
     res.setHeader("access-control-allow-headers", "content-type");
+    res.setHeader("vary", "Origin");
   }
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -439,7 +568,7 @@ const server = http.createServer((req, res) => {
     res.end(req.url === "/healthz" ? "ok" : USAGE);
     return;
   }
-  if (req.method === "POST" && req.url?.startsWith("/convert")) {
+  if (req.method === "POST" && (req.url === "/convert" || req.url?.startsWith("/convert?"))) {
     handleConvert(req, res).catch((err) => {
       console.error(err);
       if (!res.headersSent) res.writeHead(500, { "content-type": "text/plain" });

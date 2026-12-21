@@ -53,6 +53,7 @@ function runStream(make: () => StreamLike, data: Uint8Array, maxBytes: number, w
     throw err;
   }
   if (exceeded) throw new DecompressionLimitError(what, maxBytes);
+  if (chunks.length === 1) return chunks[0]!;
   const out = new Uint8Array(total);
   let at = 0;
   for (const chunk of chunks) {

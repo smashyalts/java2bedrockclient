@@ -1,15 +1,41 @@
 import { parse, type ParseError } from "jsonc-parser";
 
 /**
+ * Parse JSON the fast, spec-compliant way first: native `JSON.parse` preserves
+ * a literal `"__proto__"` key as an own data property (jsonc-parser assigned it
+ * through the prototype setter and silently dropped it — R2-25) and is several
+ * times faster on the large files packs ship. Only text native JSON rejects
+ * (comments, trailing commas) falls through to jsonc-parser.
+ */
+function parseNative(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
  * Lenient JSON parse: tolerates comments, trailing commas, and BOM — all of
  * which appear in real-world resource packs. Returns undefined on fatal errors.
  */
 export function parseLenientJson<T = unknown>(text: string): T | undefined {
+  const clean = text.replace(/^﻿/, "");
+  const native = parseNative(clean);
+  if (native.ok) return native.value as T;
   const errors: ParseError[] = [];
-  const result = parse(text.replace(/^﻿/, ""), errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-  }) as T | undefined;
+  let result: T | undefined;
+  try {
+    result = parse(clean, errors, {
+      allowTrailingComma: true,
+      disallowComments: false,
+    }) as T | undefined;
+  } catch {
+    // jsonc-parser is recursive: ~100k nested brackets overflow the stack and
+    // throw RangeError. A malformed upload must read as "unparseable", never
+    // as an exception escaping a pre-stage parser (R2-28).
+    return undefined;
+  }
   // jsonc-parser recovers from most errors; only bail if nothing was parsed.
   if (result === undefined && errors.length > 0) return undefined;
   return result;
@@ -27,11 +53,19 @@ export function parseLenientJson<T = unknown>(text: string): T | undefined {
  * normal in hand-written pack JSON and are not damage.
  */
 export function parseStrictJson<T = unknown>(text: string): T | undefined {
+  const clean = text.replace(/^﻿/, "");
+  const native = parseNative(clean);
+  if (native.ok) return native.value as T;
   const errors: ParseError[] = [];
-  const result = parse(text.replace(/^﻿/, ""), errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-  }) as T | undefined;
+  let result: T | undefined;
+  try {
+    result = parse(clean, errors, {
+      allowTrailingComma: true,
+      disallowComments: false,
+    }) as T | undefined;
+  } catch {
+    return undefined; // stack-overflowing nesting is unparseable, not fatal (R2-28)
+  }
   if (errors.length > 0) return undefined;
   return result;
 }

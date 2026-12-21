@@ -2,7 +2,7 @@ import { deflateSync } from "fflate";
 import { deflateRaw as pakoDeflateRaw } from "pako";
 import { crc32 } from "../util/crc32.js";
 import { VirtualFs } from "./vfs.js";
-import { readZipResilient } from "./zipReader.js";
+import { readZipResilient, type ByteBudget } from "./zipReader.js";
 import { isGzip, readTarGzDetailed } from "./tar.js";
 
 export interface ReadZipResult {
@@ -17,9 +17,9 @@ export interface ReadZipResult {
  * tolerates deliberately corrupted archives ("pack protection"); unreadable
  * entries are reported, not fatal.
  */
-export function readZipDetailed(bytes: Uint8Array): ReadZipResult {
-  if (isGzip(bytes)) return readTarGzDetailed(bytes);
-  const result = readZipResilient(bytes);
+export function readZipDetailed(bytes: Uint8Array, budget?: ByteBudget): ReadZipResult {
+  if (isGzip(bytes)) return readTarGzDetailed(bytes, budget);
+  const result = readZipResilient(bytes, budget);
   const vfs = new VirtualFs();
   for (const entry of result.entries) {
     vfs.write(entry.name, entry.data);

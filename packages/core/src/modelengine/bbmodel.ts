@@ -102,8 +102,13 @@ export interface BbExtractedTexture {
 const MAX_TEXTURE_BYTES = 16 * 1024 * 1024;
 /** Largest total decoded texture payload accepted from one `.bbmodel`. */
 const MAX_TEXTURES_TOTAL_BYTES = 64 * 1024 * 1024;
+/** Largest number of embedded textures accepted from one `.bbmodel`. */
+const MAX_TEXTURES_PER_MODEL = 256;
 /** Base64 source longer than this is rejected before decoding (≈ 4/3 bytes). */
 const MAX_TEXTURE_SOURCE_CHARS = Math.ceil((MAX_TEXTURE_BYTES * 4) / 3) + 1024;
+
+const positiveOr = (value: unknown, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 
 /** Decode the base64 `source` of every texture with usable image data. */
 export function extractTextures(model: BbModel): BbExtractedTexture[] {
@@ -113,6 +118,12 @@ export function extractTextures(model: BbModel): BbExtractedTexture[] {
   textures.forEach((tex, i) => {
     const src = tex.source;
     if (typeof src !== "string") return;
+    // Count cap: 70,000 tiny "AA==" textures stayed under the byte budget and
+    // produced >65,535 output files, crashing writeZip after every stage ran
+    // (R2-14).
+    if (out.length >= MAX_TEXTURES_PER_MODEL) {
+      throw new Error(`embedded texture count exceeds the ${MAX_TEXTURES_PER_MODEL} per-model limit`);
+    }
     // A `.bbmodel` is JSON in the config zip / pack; embedded textures are
     // arbitrary-length base64. Cap per texture and in total so one blueprint
     // cannot allocate unbounded memory (R-01).
@@ -135,8 +146,8 @@ export function extractTextures(model: BbModel): BbExtractedTexture[] {
     if (totalBytes > MAX_TEXTURES_TOTAL_BYTES) {
       throw new Error(`embedded textures exceed the ${MAX_TEXTURES_TOTAL_BYTES} byte model budget`);
     }
-    const width = tex.width && tex.width > 0 ? tex.width : (model.resolution?.width ?? 16);
-    const height = tex.height && tex.height > 0 ? tex.height : (model.resolution?.height ?? 16);
+    const width = positiveOr(tex.width, positiveOr(model.resolution?.width, 16));
+    const height = positiveOr(tex.height, positiveOr(model.resolution?.height, 16));
     out.push({
       index: i,
       name: sanitizeTextureName(tex.name ?? `texture_${i}`),
@@ -145,7 +156,7 @@ export function extractTextures(model: BbModel): BbExtractedTexture[] {
       height,
       // A texture taller than wide is a vertical flipbook strip.
       animated: tex.animation === true || height > width,
-      frameTime: tex.frame_time ?? 1,
+      frameTime: typeof tex.frame_time === "number" && Number.isFinite(tex.frame_time) && tex.frame_time > 0 ? tex.frame_time : 1,
     });
   });
   return out;

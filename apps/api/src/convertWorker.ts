@@ -11,7 +11,7 @@
  * handles conversions one at a time; the parent kills it on timeout or crash
  * and spawns a fresh one for the next job.
  */
-import { convertPack, parseOraxenConfigZips, type ConvertOptions } from "@geyser-converter/core";
+import { convertPack, type ConvertOptions } from "@geyser-converter/core";
 
 interface WorkerRequest {
   packBytes: Uint8Array;
@@ -36,17 +36,8 @@ process.on("message", async (req: WorkerRequest) => {
   try {
     const options: Partial<ConvertOptions> = { ...req.options };
     if (req.configZips.length > 0) {
-      const hints = parseOraxenConfigZips(req.configZips);
-      options.baseItemHints = hints.baseItems;
-      options.displayNameHints = hints.displayNames;
-      options.equippableHints = hints.equippables;
-      options.cmdItemKeys = hints.cmdKeys;
-      options.colorHints = hints.colors;
-      options.backpackItems = hints.backpacks;
-      options.furnitureItems = hints.furniture;
-      options.furnitureTransforms = hints.furnitureTransforms;
-      // Forward the config zips too: the pipeline scans them for .bbmodel
-      // blueprints, which the browser worker already does.
+      // The pipeline parses the zips once (hints + ModelEngine blueprint scan);
+      // see convertPack in packages/core/src/convert/pipeline.ts.
       options.pluginConfigZips = req.configZips;
       options.configZipProvided = true;
     }

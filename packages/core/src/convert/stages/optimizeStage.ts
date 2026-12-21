@@ -1,6 +1,6 @@
 import type { ConversionContext, PipelineStage } from "../context.js";
 import { parseLenientJson } from "../../java/json.js";
-import { decodePng, encodePng, type RgbaImage } from "../../image/png.js";
+import { decodePng, encodePng, readPngHeader, type RgbaImage } from "../../image/png.js";
 import { fastHash } from "../../util/hash.js";
 
 /**
@@ -76,16 +76,12 @@ function pngBitDepth(bytes: Uint8Array): number {
   return bytes.length >= 25 ? bytes[24]! : 0;
 }
 
-/** width*height straight from the IHDR, or a nominal size when unreadable. */
+/** width*height straight from a validated PNG IHDR, or a nominal size otherwise. */
 function pngPixelCount(bytes: Uint8Array | undefined): number {
-  if (bytes === undefined || bytes.length < 24) return 16 * 16;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = view.getUint32(16);
-  const height = view.getUint32(20);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return 16 * 16;
-  }
-  return width * height;
+  if (bytes === undefined) return 16 * 16;
+  const header = readPngHeader(bytes);
+  if (header === undefined) return 16 * 16;
+  return header.width * header.height;
 }
 
 export const optimizeStage: PipelineStage = {

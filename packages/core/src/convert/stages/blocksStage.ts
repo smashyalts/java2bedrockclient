@@ -219,27 +219,50 @@ function convertBlockstates(
 /** True when a Java multipart `when` condition matches a full block state. */
 function whenMatches(when: unknown, state: Record<string, string>): boolean {
   if (when === undefined || when === null) return true;
-  if (Array.isArray(when)) return when.some((w) => whenMatches(w, state));
+  if (Array.isArray(when)) {
+    for (let i = 0; i < when.length; i++) if (whenMatches(when[i], state)) return true;
+    return false;
+  }
   if (typeof when !== "object") return false;
   const obj = when as Record<string, unknown>;
   // Java's StatePredicate allows "OR"/"AND" keys alongside ordinary property
   // conditions in the same object; every key must hold (they are ANDed).
+  // Allocation-free on purpose: this runs parts × 1,150 states times (R2-09).
   for (const key of Object.keys(obj)) {
     if (key === "OR") {
-      const list = Array.isArray(obj.OR) ? obj.OR : [obj.OR];
-      if (!list.some((w) => whenMatches(w, state))) return false;
+      const v = obj.OR;
+      const list = Array.isArray(v) ? v : [v];
+      let ok = false;
+      for (let i = 0; i < list.length; i++) {
+        if (whenMatches(list[i], state)) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) return false;
       continue;
     }
     if (key === "AND") {
-      const list = Array.isArray(obj.AND) ? obj.AND : [obj.AND];
-      if (!list.every((w) => whenMatches(w, state))) return false;
+      const v = obj.AND;
+      const list = Array.isArray(v) ? v : [v];
+      for (let i = 0; i < list.length; i++) if (!whenMatches(list[i], state)) return false;
       continue;
     }
-    const actual = state[key];
+    const actual = Object.hasOwn(state, key) ? state[key] : undefined;
     if (actual === undefined) return false;
     const raw = obj[key];
-    const expected = Array.isArray(raw) ? raw : [raw];
-    if (!expected.some((v) => String(v).toLowerCase() === actual)) return false;
+    if (Array.isArray(raw)) {
+      let ok = false;
+      for (let i = 0; i < raw.length; i++) {
+        if (String(raw[i]).toLowerCase() === actual) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) return false;
+    } else if (String(raw).toLowerCase() !== actual) {
+      return false;
+    }
   }
   return true;
 }
@@ -275,17 +298,40 @@ function convertMultipart(
     }
   }
 
+  // Cap the part list: each part is checked against up to 1,150 states, so a
+  // multi-MB blockstate with 100k+ parts burned tens of seconds of CPU (R2-09).
+  // No legitimate multipart blockstate comes near 4096 parts.
+  const MAX_MULTIPART_PARTS = 4096;
+  if (multipart.length > MAX_MULTIPART_PARTS) {
+    ctx.report.approximated(
+      "blocks",
+      path,
+      `multipart has ${multipart.length} parts — only the first ${MAX_MULTIPART_PARTS} are considered`,
+    );
+  }
   const parts: MultipartPart[] = [];
-  for (const raw of multipart) {
+  const seenParts = new Set<string>();
+  for (const raw of multipart.slice(0, MAX_MULTIPART_PARTS)) {
     if (raw === null || typeof raw !== "object") continue;
     const obj = raw as Record<string, unknown>;
     const applyRaw = obj["apply"];
     const variant = Array.isArray(applyRaw) ? (applyRaw[0] as BlockstateVariant | undefined) : (applyRaw as BlockstateVariant | undefined);
+    let part: MultipartPart;
     if (variant !== undefined && variant !== null && typeof variant === "object" && typeof variant.model === "string") {
-      parts.push({ when: obj["when"], variant });
+      part = { when: obj["when"], variant };
     } else {
-      parts.push({ when: obj["when"], variant: undefined });
+      part = { when: obj["when"], variant: undefined };
     }
+    // Collapse duplicates (common in exported packs) before the state loop.
+    let key: string;
+    try {
+      key = JSON.stringify([part.when ?? null, part.variant?.model ?? null, part.variant?.x ?? 0, part.variant?.y ?? 0]);
+    } catch {
+      key = "";
+    }
+    if (key !== "" && seenParts.has(key)) continue;
+    if (key !== "") seenParts.add(key);
+    parts.push(part);
   }
   if (parts.length === 0) return;
 
@@ -420,8 +466,12 @@ function buildBlockDefinition(
   resolved: ResolvedModel,
 ): BuiltBlockDefinition | undefined {
   // Registry name: block models whose ids sanitise identically get distinct
-  // atlas/geometry file names instead of overwriting each other (R-04).
-  const name = uniqueGeneratedName(ctx.generatedNames, "block", modelId, BLOCK_TEXTURE_PATH_RESERVED);
+  // atlas/geometry file names instead of overwriting each other (R-04). The
+  // "model:"/"texture:" seed prefix shares ONE "block" namespace with
+  // registerTerrainTexture while the readable name still comes from the raw
+  // id — a block model and a face texture with the same id used to write the
+  // same file and terrain key (R2-17).
+  const name = uniqueGeneratedName(ctx.generatedNames, "block", `model:${modelId}`, BLOCK_TEXTURE_PATH_RESERVED, modelId);
   const elements = resolved.elements ?? [];
   if (elements.length === 0) return undefined;
 
@@ -532,7 +582,13 @@ function registerTerrainTexture(ctx: ConversionContext, textureId: string): stri
   // Names are allocated through the registry so two texture ids that sanitise
   // to the same identifier (`ruby-sword` / `ruby_sword`) do not share one
   // terrain key and file (R-04). Same texture id → same key.
-  const textureName = uniqueGeneratedName(ctx.generatedNames, "block-texture", textureId, BLOCK_TEXTURE_PATH_RESERVED);
+  const textureName = uniqueGeneratedName(
+    ctx.generatedNames,
+    "block",
+    `texture:${textureId}`,
+    BLOCK_TEXTURE_PATH_RESERVED,
+    textureId,
+  );
   const key = `gcb_${textureName}`;
   ctx.blockTextureKeys.set(textureId, key);
   if (ctx.terrainTextures.has(key)) return key;

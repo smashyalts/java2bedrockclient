@@ -240,10 +240,11 @@ function lootTableId(path: string): string | undefined {
  * of another table it defers to. Only the first is needed — tables that mix
  * several different host items cannot be reduced to one binding anyway.
  */
-function firstEntry(node: unknown): { kind: "item" | "ref"; value: string } | undefined {
+function firstEntry(node: unknown, depth = 0): { kind: "item" | "ref"; value: string } | undefined {
+  if (depth > 200) return undefined;
   if (Array.isArray(node)) {
     for (const child of node) {
-      const found = firstEntry(child);
+      const found = firstEntry(child, depth + 1);
       if (found !== undefined) return found;
     }
     return undefined;
@@ -268,7 +269,7 @@ function firstEntry(node: unknown): { kind: "item" | "ref"; value: string } | un
   for (const [key, value] of Object.entries(obj)) {
     // Component blocks describe the item, not which entry it came from.
     if (key === "components") continue;
-    const found = firstEntry(value);
+    const found = firstEntry(value, depth + 1);
     if (found !== undefined) return found;
   }
   return undefined;
@@ -319,9 +320,10 @@ function dataCategory(path: string): string | undefined {
  * that names one re-scopes its whole subtree, so `components` nested under a
  * loot-table `functions` array still bind to the entry's item.
  */
-function walk(node: unknown, base: string | undefined, rank: number, scan: DatapackScan): void {
+function walk(node: unknown, base: string | undefined, rank: number, scan: DatapackScan, depth = 0): void {
+  if (depth > 200) return;
   if (Array.isArray(node)) {
-    for (const child of node) walk(child, base, rank, scan);
+    for (const child of node) walk(child, base, rank, scan, depth + 1);
     return;
   }
   const obj = asRecord(node);
@@ -333,7 +335,7 @@ function walk(node: unknown, base: string | undefined, rank: number, scan: Datap
 
   for (const [key, value] of Object.entries(obj)) {
     if (key === "components") continue;
-    walk(value, scope, rank, scan);
+    walk(value, scope, rank, scan, depth + 1);
   }
 }
 
@@ -413,11 +415,12 @@ function component(components: Record<string, unknown>, name: string): unknown {
  * a bare `translate` key ("block.stellarity.ashen_froglight") is an id, not a
  * name, so it is skipped unless the author supplied a `fallback`.
  */
-function plainText(value: unknown): string | undefined {
+function plainText(value: unknown, depth = 0): string | undefined {
+  if (depth > 200) return undefined;
   if (typeof value === "string") return value.trim() === "" ? undefined : value.trim();
   if (Array.isArray(value)) {
     for (const part of value) {
-      const text = plainText(part);
+      const text = plainText(part, depth + 1);
       if (text !== undefined) return text;
     }
     return undefined;

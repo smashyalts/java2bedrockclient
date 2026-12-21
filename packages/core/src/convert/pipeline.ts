@@ -1,5 +1,8 @@
-import { readZipDetailed, writeZip } from "../io/zip.js";
+import { writeZip } from "../io/zip.js";
 import { VirtualFs } from "../io/vfs.js";
+import { parseOraxenConfigZips } from "../java/oraxen.js";
+import { TextureCache } from "../image/textureCache.js";
+import { safeReportText } from "../io/pathSafe.js";
 import { JavaPack } from "../java/javaPack.js";
 import { mergeJavaPacks } from "../java/mergePacks.js";
 import { ConversionReport } from "../report/report.js";
@@ -54,6 +57,8 @@ export interface ConvertResult {
    * Unzip into `extensions/geysermodelengineextension/input/` and reload Geyser.
    */
   modelEngineInput: Uint8Array | undefined;
+  /** Number of items discovered in attached plugin config zips (for the UI). */
+  hintCount?: number;
   report: ReturnType<ConversionReport["toJSON"]>;
   /** Per-stage and hot-op timing breakdown for performance analysis. */
   timings: ReturnType<Timings["toJSON"]>;
@@ -131,6 +136,21 @@ export async function convertPack(
     );
   }
 
+  // Plugin config zips are parsed ONCE here, not by each caller: the pipeline
+  // needs the hints AND the parsed VFSs (ModelEngine blueprints live in the
+  // same zips). Callers may still pass pre-parsed hint tables; those win.
+  const configZips = options?.pluginConfigZips ?? [];
+  let parsedConfig: ReturnType<typeof parseOraxenConfigZips> | undefined;
+  if (configZips.length > 0) {
+    try {
+      parsedConfig = parseOraxenConfigZips(configZips);
+    } catch (err) {
+      throw new Error(
+        `A plugin config / datapack zip could not be read (${err instanceof Error ? err.message : String(err)}). ` +
+          `Remove it and convert again — the resource pack itself is unaffected.`,
+      );
+    }
+  }
   const opts: ConvertOptions = {
     packName: options?.packName ?? "Converted Pack",
     packNames: options?.packNames ?? DEFAULT_OPTIONS.packNames,
@@ -142,15 +162,17 @@ export async function convertPack(
     // null-prototype records with type-checked values: a model or config key
     // such as "constructor" or "__proto__" must read back undefined, not an
     // Object.prototype function (R-09).
-    baseItemHints: stringRecord(options?.baseItemHints ?? DEFAULT_OPTIONS.baseItemHints),
-    displayNameHints: stringRecord(options?.displayNameHints ?? DEFAULT_OPTIONS.displayNameHints),
-    equippableHints: equippableRecord(options?.equippableHints ?? DEFAULT_OPTIONS.equippableHints),
-    cmdItemKeys: stringRecord(options?.cmdItemKeys ?? DEFAULT_OPTIONS.cmdItemKeys),
-    colorHints: numberRecord(options?.colorHints ?? DEFAULT_OPTIONS.colorHints),
-    backpackItems: options?.backpackItems ?? DEFAULT_OPTIONS.backpackItems,
-    furnitureItems: options?.furnitureItems ?? DEFAULT_OPTIONS.furnitureItems,
-    furnitureTransforms: nullProtoRecord(options?.furnitureTransforms ?? DEFAULT_OPTIONS.furnitureTransforms),
-    configZipProvided: options?.configZipProvided ?? false,
+    baseItemHints: stringRecord(options?.baseItemHints ?? parsedConfig?.baseItems ?? DEFAULT_OPTIONS.baseItemHints),
+    displayNameHints: stringRecord(options?.displayNameHints ?? parsedConfig?.displayNames ?? DEFAULT_OPTIONS.displayNameHints),
+    equippableHints: equippableRecord(options?.equippableHints ?? parsedConfig?.equippables ?? DEFAULT_OPTIONS.equippableHints),
+    cmdItemKeys: stringRecord(options?.cmdItemKeys ?? parsedConfig?.cmdKeys ?? DEFAULT_OPTIONS.cmdItemKeys),
+    colorHints: numberRecord(options?.colorHints ?? parsedConfig?.colors ?? DEFAULT_OPTIONS.colorHints),
+    backpackItems: options?.backpackItems ?? parsedConfig?.backpacks ?? DEFAULT_OPTIONS.backpackItems,
+    furnitureItems: options?.furnitureItems ?? parsedConfig?.furniture ?? DEFAULT_OPTIONS.furnitureItems,
+    furnitureTransforms: nullProtoRecord(
+      options?.furnitureTransforms ?? parsedConfig?.furnitureTransforms ?? DEFAULT_OPTIONS.furnitureTransforms,
+    ),
+    configZipProvided: options?.configZipProvided ?? parsedConfig !== undefined,
     maxAnimationFrames: options?.maxAnimationFrames ?? DEFAULT_OPTIONS.maxAnimationFrames,
     optimizePack: options?.optimizePack ?? DEFAULT_OPTIONS.optimizePack,
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
@@ -178,7 +200,7 @@ export async function convertPack(
     configZipProvided: false,
     definitionTextures: new Map(),
     usedBedrockIdentifiers: new Set(),
-    textureCache: new Map(),
+    textureCache: new TextureCache(),
     geometryHandledTextures: new Set(),
     displayEntityMappings: [],
     inferredHostItems: new Map(),
@@ -312,19 +334,35 @@ export async function convertPack(
   // the GeyserModelEngine input bundle. Scan the main pack AND any plugin config
   // zips (blueprints often ship in the ModelEngine plugin folder, not the RP).
   const meSources = [inputVfs];
-  for (const zip of options?.pluginConfigZips ?? []) {
-    try {
-      meSources.push(readZipDetailed(zip).vfs);
-    } catch {
-      // Unreadable config zip — main-pack scan still runs.
-    }
+  // Reuse the config-zip VFSs parsed once at the top of convertPack instead of
+  // inflating every zip a second time (R2-26). A pre-parsed caller that also
+  // supplied raw pluginConfigZips without hints still gets its blueprints read
+  // only if the parse above ran; with hints-only callers there is nothing extra
+  // to scan.
+  if (parsedConfig?.sources !== undefined) {
+    for (const vfs of parsedConfig.sources) meSources.push(vfs);
   }
-  const meResult = buildModelEngineInput(meSources);
+  let meResult;
+  try {
+    meResult = buildModelEngineInput(meSources);
+  } catch (err) {
+    // buildModelEngineInput isolates per-model failures; a throw here is an
+    // internal/limit condition and must not discard the finished conversion.
+    meResult = { files: new Map(), models: [], failed: [{ source: ".bbmodel scan", reason: err instanceof Error ? err.message : String(err) }], approximations: [] };
+  }
   let modelEngineInput: Uint8Array | undefined;
   if (meResult.models.length > 0) {
-    const meVfs = new VirtualFs();
-    for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
-    modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime });
+    try {
+      const meVfs = new VirtualFs();
+      for (const [path, bytes] of meResult.files) meVfs.write(path, bytes);
+      modelEngineInput = writeZip(meVfs, { mtime: opts.buildTime });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      meResult.failed.push({ source: "modelengine_input.zip", reason: safeReportText(reason, 300) });
+      ctx.report.skipped("modelengine", "modelengine_input.zip", safeReportText(`not emitted: ${reason}`, 300));
+    }
+  }
+  if (modelEngineInput !== undefined) {
     ctx.report.converted(
       "modelengine",
       `${meResult.models.length} ModelEngine model(s) from .bbmodel blueprints`,
@@ -334,9 +372,9 @@ export async function convertPack(
       ],
     );
   }
-  for (const f of meResult.failed) ctx.report.skipped("modelengine", f.source, f.reason);
+  for (const f of meResult.failed) ctx.report.skipped("modelengine", safeReportText(f.source, 200), safeReportText(f.reason, 300));
   for (const a of meResult.approximations) {
-    for (const note of a.notes) ctx.report.approximated("modelengine", a.source, note);
+    for (const note of a.notes) ctx.report.approximated("modelengine", safeReportText(a.source, 200), safeReportText(note, 300));
   }
 
   const hasMappings = Object.keys(ctx.geyserMappings.items).length > 0;
@@ -359,6 +397,7 @@ export async function convertPack(
         ? buildDisplayEntityConfig(new Set(ctx.displayEntityMappings.map((e) => e.type)))
         : undefined,
     modelEngineInput,
+    ...(parsedConfig !== undefined ? { hintCount: parsedConfig.items } : {}),
     report: ctx.report.toJSON(),
     timings: timings.toJSON(),
   };
