@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
-import { zipSync, zlibSync } from "fflate";
+import { unzlibSync, zipSync, zlibSync } from "fflate";
 import { encode } from "fast-png";
 import { convertPack, optimizeJavaPack, readZip } from "../src/index.js";
 import { optimizeOgg, vorbisIdentity } from "../src/audio/vorbis.js";
 import { compactLayout, layoutTag } from "../src/bedrock/compactLayout.js";
 import { isVanillaTexturePath } from "../src/bedrock/vanillaTextureRoots.js";
 import { decodePng, readPngHeader, settleModelTexture } from "../src/image/png.js";
+import { zlibOptimal } from "../src/image/deflateOptimal.js";
 import { crushPng } from "../src/image/pngCrush.js";
 import { VirtualFs } from "../src/io/vfs.js";
 import { minifyJsonText } from "../src/java/minifyJson.js";
@@ -374,5 +375,36 @@ describe("settleModelTexture", () => {
     const img = image();
     settleModelTexture(img, "entity");
     expect([...img.data]).toEqual([9, 8, 7, 0, 40, 50, 60, 0, 40, 50, 60, 255]);
+  });
+});
+
+describe("zlibOptimal", () => {
+  const noise = (n: number, values: number): Uint8Array => {
+    let x = 1;
+    return Uint8Array.from({ length: n }, () => (x = Math.imul(x, 1103515245) + 12345) >>> 16).map((v) => v % values);
+  };
+  const cases: Record<string, Uint8Array> = {
+    empty: new Uint8Array(0),
+    "one byte": Uint8Array.of(7),
+    "one repeated byte": new Uint8Array(5000).fill(9),
+    "runs of different lengths": Uint8Array.from({ length: 6000 }, (_, i) => (i % 97 < 60 ? 0 : i % 7)),
+    "incompressible bytes": noise(3000, 256),
+    "few values": noise(4000, 3),
+    "two kinds of data": Uint8Array.from([...noise(4000, 4), ...noise(4000, 200)]),
+    "every byte value": Uint8Array.from({ length: 1024 }, (_, i) => i),
+    "bytes whose hashes collide": noise(1000, 4).map((v) => 1 + v * 32).reduce((out, v, i) => out.fill(v, i * 4, i * 4 + 4), new Uint8Array(4000)),
+    "repeats at the edge of the window": Uint8Array.from([...noise(300, 256), ...new Uint8Array(32768 - 300), ...noise(300, 256)]),
+  };
+  for (const [name, data] of Object.entries(cases)) {
+    it(`round-trips: ${name}`, () => {
+      const out = zlibOptimal(data, 8);
+      expect(unzlibSync(out)).toEqual(data);
+      expect(out.length).toBeLessThanOrEqual(zlibSync(data, { level: 9 }).length);
+    });
+  }
+
+  it("gives the same bytes every time", () => {
+    const data = cases["few values"]!;
+    expect(zlibOptimal(data)).toEqual(zlibOptimal(data));
   });
 });

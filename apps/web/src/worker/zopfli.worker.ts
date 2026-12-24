@@ -4,7 +4,9 @@
  * oxipng (Squoosh's wasm build — filter search + max-effort deflate). A second
  * pass then searches palette orders and colour types oxipng does not try,
  * deflated with libdeflate; below level 4 only on small images and mostly
- * blank sheets, where it is quick. Pixels are unchanged, only the encoding shrinks. Nested under the conversion worker (see zopfliPool.ts).
+ * blank sheets, where it is quick. From level 4 on the best encodings also go
+ * through our own slow deflate. Pixels are unchanged, only the encoding shrinks.
+ * Nested under the conversion worker (see zopfliPool.ts).
  *
  * oxipng (wasm-bindgen) initializes cleanly in the browser, unlike the older
  * emscripten zopfli whose runtime never fired and hung the pass.

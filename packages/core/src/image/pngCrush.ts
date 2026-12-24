@@ -1,3 +1,4 @@
+import { zlibOptimal } from "./deflateOptimal.js";
 import { decodePng, pngChunk, readPngHeader, assemblePng, type RgbaImage } from "./png.js";
 
 /**
@@ -35,6 +36,10 @@ const MAX_SHEET_PIXELS = 2048 * 2048;
 const RANK_LEVEL = 10;
 const FINAL_LEVEL = 12;
 const FINALISTS = 6;
+/** Instead of a level: our own slow deflate (deflateOptimal.ts). */
+const OPTIMAL = -1;
+/** Finalists that also get the slow deflate; more of them add under 0.2%. */
+const DEEP_FINALISTS = 2;
 
 interface Layout {
   colorType: number;
@@ -66,7 +71,7 @@ export function smallestInZip(encodings: Uint8Array[], zlib: ZlibCompressor): Ui
 /**
  * PNG with the same pixels that zips smaller, or undefined when there is none.
  * `quick` searches only small images and mostly blank sheets, which is where
- * oxipng's fast levels leave the most behind.
+ * oxipng's fast levels leave the most behind, and skips the slow deflate.
  */
 export function crushPng(bytes: Uint8Array, zlib: ZlibCompressor, quick = false): Uint8Array | undefined {
   const header = readPngHeader(bytes);
@@ -76,7 +81,7 @@ export function crushPng(bytes: Uint8Array, zlib: ZlibCompressor, quick = false)
   if (pixels > MAX_SHEET_PIXELS) return undefined;
   const image = decodePng(bytes);
   let candidate: Uint8Array;
-  if (pixels <= (quick ? QUICK_PIXELS : MAX_PIXELS)) candidate = crushImage(image, zlib);
+  if (pixels <= (quick ? QUICK_PIXELS : MAX_PIXELS)) candidate = crushImage(image, zlib, !quick);
   else if (isMostlyBlank(image)) candidate = encodeSheet(image, zlib);
   else return undefined;
   const best = smallestInZip([bytes, candidate], zlib);
@@ -110,15 +115,17 @@ function encode(image: RgbaImage, layout: Layout, filter: Filter, zlib: ZlibComp
   view.setUint32(4, image.height);
   ihdr[8] = layout.depth;
   ihdr[9] = layout.colorType;
+  const raw = applyFilter(layout, image.height, filter);
   return assemblePng([
     pngChunk("IHDR", ihdr),
     ...layout.chunks,
-    pngChunk("IDAT", zlib(applyFilter(layout, image.height, filter), level)),
+    pngChunk("IDAT", level === OPTIMAL ? zlibOptimal(raw) : zlib(raw, level)),
     pngChunk("IEND", new Uint8Array(0)),
   ]);
 }
 
-export function crushImage(image: RgbaImage, zlib: ZlibCompressor): Uint8Array {
+/** `deep` runs the best encodings of images up to 256² through our slow deflate as well. */
+export function crushImage(image: RgbaImage, zlib: ZlibCompressor, deep = false): Uint8Array {
   const full = image.width * image.height <= FULL_SEARCH_PIXELS;
   let finalists: { layout: Layout; filter: Filter; size: number }[] = [];
   for (const layout of layouts(image, full)) {
@@ -129,10 +136,18 @@ export function crushImage(image: RgbaImage, zlib: ZlibCompressor): Uint8Array {
     // Filtered rows are rebuilt for the finalists; only layouts stay in memory.
     finalists = finalists.sort((a, b) => a.size - b.size).slice(0, FINALISTS);
   }
-  return smallestInZip(
-    finalists.map(({ layout, filter }) => encode(image, layout, filter, zlib, FINAL_LEVEL)),
-    zlib,
-  );
+  const encoded = finalists
+    .map((f) => {
+      const png = encode(image, f.layout, f.filter, zlib, FINAL_LEVEL);
+      return { ...f, png, size: zippedSize(png, zlib) };
+    })
+    .sort((a, b) => a.size - b.size);
+  if (!deep || !full) return encoded[0]!.png;
+  const small = image.width * image.height <= QUICK_PIXELS;
+  const slow = encoded
+    .slice(0, small ? DEEP_FINALISTS : 1)
+    .map(({ layout, filter }) => encode(image, layout, filter, zlib, OPTIMAL));
+  return smallestInZip([encoded[0]!.png, ...slow], zlib);
 }
 
 const red = (c: number): number => c >>> 24;
