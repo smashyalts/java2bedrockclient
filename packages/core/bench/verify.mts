@@ -2,7 +2,7 @@
 // Converts with the optimizer off (reference) and on, at a pinned build time,
 // verifies the optimized pack loses nothing, and converts once more to check
 // the bytes are reproducible. Exit code 1 on any failure.
-// Usage: node <flags> verify.mts <pack.zip> [--max] [--oxipng [--web-default]] [--compact] [--libdeflate]
+// Usage: node <flags> verify.mts <pack.zip> [--max] [--oxipng [--web-default]] [--compact] [--libdeflate] [--sheets] [--root-textures] [--drop-english]
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -21,15 +21,22 @@ const recompressor = args.includes("--oxipng") ? await createOxipngRecompressor(
 
 const compactLayout = args.includes("--compact");
 const zipDeflater = args.includes("--libdeflate") ? await loadLibdeflate() : undefined;
-const options = { packName, optimizePack: true, compactLayout, maxCompression, recompressor, zipDeflater, buildTime };
+const rootTextures = args.includes("--root-textures");
+const dropEnglishDuplicates = args.includes("--drop-english");
+// Changes what the converter draws from, not how it is packed, so both sides get it.
+const animationSheets = args.includes("--sheets");
+const options = {
+  packName, animationSheets, optimizePack: true, compactLayout, rootTextures, dropEnglishDuplicates, maxCompression, recompressor, zipDeflater, buildTime,
+};
 
-const ref = await convertPack(bytes, { packName, optimizePack: false, buildTime });
+const ref = await convertPack(bytes, { packName, animationSheets, optimizePack: false, buildTime });
 const opt = await convertPack(bytes, options);
 const again = await convertPack(bytes, options);
 const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
 
 const report = verifyLosslessPacks(ref.mcpack, opt.mcpack, {
   compactLayout,
+  englishFallback: dropEnglishDuplicates,
   externalText: `${ref.geyserMappings ?? ""}${ref.geyserBlockMappings ?? ""}`,
 });
 // Whatever ships next to the pack must not change with the optimizer.

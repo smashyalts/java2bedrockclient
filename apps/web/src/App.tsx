@@ -28,6 +28,9 @@ export function App() {
   const [maxAnimationFrames, setMaxAnimationFrames] = useState(0);
   const [optimizePack, setOptimizePack] = useState(true);
   const [compactLayout, setCompactLayout] = useState(true);
+  const [animationSheets, setAnimationSheets] = useState(false);
+  const [rootTextures, setRootTextures] = useState(false);
+  const [dropEnglishDuplicates, setDropEnglishDuplicates] = useState(false);
   const [maxCompression, setMaxCompression] = useState(false);
   const [animate2dHeldItems, setAnimate2dHeldItems] = useState(false);
   const [oxipngLevel, setOxipngLevel] = useState(4);
@@ -78,6 +81,7 @@ export function App() {
             packName,
             packNames: files.map((f) => f.name),
             attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems,
+            animationSheets, rootTextures, dropEnglishDuplicates,
           },
           proxy((stage: string, done: number, total: number) => {
             if (stale()) return;
@@ -96,7 +100,7 @@ export function App() {
         setPhase({ kind: "error", message: err instanceof Error ? err.message : String(err) });
       }
     },
-    [run, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems, oxipngLevel, configZips],
+    [run, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems, animationSheets, rootTextures, dropEnglishDuplicates, oxipngLevel, configZips],
   );
 
   const cancelConversion = useCallback(() => {
@@ -271,7 +275,7 @@ export function App() {
               />
               <span>
                 <b style={{ color: "var(--text)" }}>Maximum compression</b> — raises oxipng from the
-                default level 2 to the level below, and searches palette orders and color formats on bigger textures too; usually about 1% smaller
+                default level 2 to the level below, and searches palette orders and color formats on bigger textures too; also runs a slower, stronger compressor on small ones; usually up to 1% smaller
                 packs at the cost of noticeably more time on big packs.
               </span>
             </label>
@@ -346,6 +350,26 @@ export function App() {
                     <option value="entity_alphablend">entity_alphablend</option>
                   </select>
                 </label>
+                {(
+                  [
+                    [animationSheets, setAnimationSheets, true, "Animation sheets", "all frames of an animated 3D item on one texture; up to 8% smaller packs with many animations. Needs an alphatest material above"],
+                    [rootTextures, setRootTextures, optimizePack && compactLayout, "Textures in the root folder", "shorter paths; about 4% smaller packs with many icons"],
+                    [dropEnglishDuplicates, setDropEnglishDuplicates, optimizePack, "Skip untranslated texts", "leaves out translations equal to the English text; saves 1–2% on packs with many languages"],
+                  ] as const
+                ).map(([checked, set, available, title, text]) => (
+                  <label key={title} style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={checked && available}
+                      disabled={!available}
+                      onChange={(e) => set(e.target.checked)}
+                    />
+                    <span>
+                      <b style={{ color: "var(--text)" }}>Experimental: {title}</b> — {text}. Not tested in game yet, so
+                      check the pack before you use it.
+                    </span>
+                  </label>
+                ))}
                 <label style={labelStyle}>
                   Fallback base item for modern item-model assets
                   <input

@@ -408,3 +408,48 @@ describe("zlibOptimal", () => {
     expect(zlibOptimal(data)).toEqual(zlibOptimal(data));
   });
 });
+
+describe("options not yet tested in a client", () => {
+  const lang = (o: Record<string, string>): string => JSON.stringify(o);
+  const source = zipOf({
+    "pack.mcmeta": JSON.stringify({ pack: { pack_format: 34 } }),
+    "assets/minecraft/models/item/stick.json": JSON.stringify({
+      parent: "minecraft:item/handheld",
+      textures: { layer0: "minecraft:item/stick" },
+      overrides: [{ predicate: { custom_model_data: 1 }, model: "my:item/gem" }],
+    }),
+    "assets/my/models/item/gem.json": JSON.stringify({ parent: "minecraft:item/generated", textures: { layer0: "my:item/gem" } }),
+    "assets/my/textures/item/gem.png": colourful(1),
+    "assets/my/lang/en_us.json": lang({ "item.my.gem": "Gem", "item.my.ore": "Ore", "gui.done": "OK" }),
+    "assets/my/lang/de_de.json": lang({ "item.my.gem": "Juwel", "item.my.ore": "Ore", "gui.done": "OK" }),
+    "assets/my/lang/fr_fr.json": lang({ "item.my.gem": "Gem", "item.my.ore": "Ore" }),
+  });
+  const build = (options: object) => convertPack(source, { packName: "p", buildTime: 1_700_000_000, ...options });
+
+  it("rootTextures moves every texture reference along", async () => {
+    const reference = await build({ optimizePack: false });
+    const { mcpack } = await build({ compactLayout: true, rootTextures: true });
+    const pack = readZip(mcpack);
+    expect(pack.list().filter((p) => p.startsWith("textures/") && p.endsWith(".png"))).toEqual([]);
+    const items = JSON.parse(pack.readText("textures/item_texture.json")!).texture_data as Record<string, { textures: string }>;
+    for (const { textures } of Object.values(items)) expect(pack.has(`${textures}.png`)).toBe(true);
+    const externalText = reference.geyserMappings ?? "";
+    expect(verifyLosslessPacks(reference.mcpack, mcpack, { compactLayout: true, externalText }).issues).toEqual([]);
+  });
+
+  it("dropEnglishDuplicates keeps vanilla keys and real translations", async () => {
+    const reference = await build({ optimizePack: false });
+    const { mcpack } = await build({ dropEnglishDuplicates: true });
+    const pack = readZip(mcpack);
+    expect(pack.readText("texts/de_DE.lang")).toBe("item.my.gem=Juwel\ngui.done=OK\n");
+    expect(pack.readText("texts/fr_FR.lang")).toBe("item.my.gem=Gem\n");
+    expect(verifyLosslessPacks(reference.mcpack, mcpack, { englishFallback: true }).issues).toEqual([]);
+    expect(verifyLosslessPacks(reference.mcpack, mcpack).ok).toBe(false);
+  });
+
+  it("are off unless asked for", async () => {
+    const pack = readZip((await build({ compactLayout: true })).mcpack);
+    expect(pack.readText("texts/de_DE.lang")).toContain("item.my.ore=Ore");
+    expect(pack.list().filter((p) => !p.includes("/") && p.endsWith(".png") && p !== "pack_icon.png")).toEqual([]);
+  });
+});

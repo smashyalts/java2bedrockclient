@@ -1,7 +1,7 @@
 // Checks that splitting animated textures into parts draws the same as
 // stitching a whole atlas per frame: converts a pack both ways and compares
 // every face of every animated item, pixel for pixel, at a spread of times.
-// Usage: node <flags> splitParts.mts <pack.zip>
+// Usage: node <flags> splitParts.mts <pack.zip> [--sheets]
 import fs from "node:fs";
 import path from "node:path";
 import { convertPack } from "../src/index.js";
@@ -11,7 +11,7 @@ import { DrawnFaces } from "../src/verify/drawnFaces.js";
 const input = process.argv[2]!;
 const bytes = new Uint8Array(fs.readFileSync(input));
 const convert = async (splitAnimatedTextures: boolean, compactLayout: boolean): Promise<DrawnFaces> =>
-  new DrawnFaces(readZip((await convertPack(bytes, { packName: "p", splitAnimatedTextures, compactLayout })).mcpack));
+  new DrawnFaces(readZip((await convertPack(bytes, { packName: "p", splitAnimatedTextures, compactLayout, animationSheets: splitAnimatedTextures && process.argv.includes("--sheets") })).mcpack));
 const stitched = await convert(false, false);
 const split = await convert(true, true);
 

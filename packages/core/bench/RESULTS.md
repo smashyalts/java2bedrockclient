@@ -285,6 +285,65 @@ UVs in 16 units (bigger), 3-character name tag, cube key and face order, faces
 that are fully transparent, zopfli on text (≤ 0.08%), stored IDAT, merged files
 over 4 MB (0.56%, costs phone memory), other colours for the icon ring (±0.5%).
 
-Would need a test in a Bedrock client first: textures at the pack root (about
-−4% on UltimateRPG), `uv_anim` sheets for interpolated frames (about −8% on
-Stellarity), leaving out translations equal to en_US (−1.6% on Stellarity).
+Would need a test in a Bedrock client first: textures at the pack root,
+`uv_anim` sheets for interpolated frames, leaving out translations equal to
+en_US. They are switches now, see the next section.
+
+## Own deflate, switches to test in game (2026-12-24, third pass)
+
+### `zlibOptimal` (maximum compression only)
+
+Size of the IDAT streams of a sample of each pack's textures against libdeflate
+level 12, and milliseconds per texture. Every stream was inflated and compared.
+
+| Raw size | Pack | zopfli, 60 iterations | `zlibOptimal`, 30 iterations |
+|---|---|---:|---:|
+| under 1.2 KB | UltimateRPG | −1.50%, 18 ms | −2.23%, 23 ms |
+| under 1.2 KB | resourcepack-66b2dcc | −0.97%, 19 ms | −1.77%, 29 ms |
+| under 1.2 KB | Stellarity | −2.29%, 75 ms | −2.38%, 36 ms |
+| 1.2–5 KB | pack_3 | −0.83%, 162 ms | −1.63%, 97 ms |
+| over 5 KB | pack_3 | −0.73%, 577 ms | −0.97%, 577 ms |
+| over 5 KB | Stellarity | −1.13%, 587 ms | −1.37%, 467 ms |
+
+In `crushPng` the two best encodings of images up to 64² go through it, and the
+best one up to 256². `.mcpack` bytes at maximum compression:
+
+| Pack | Before | Now | Δ |
+|---|---:|---:|---:|
+| UltimateRPG | 404,019 | 400,974 | −0.75% |
+| pack_3 | 662,512 | 658,749 | −0.57% |
+| resourcepack-66b2dcc | 804,802 | 802,279 | −0.31% |
+| Stellarity | 3,732,119 | 3,724,577 | −0.20% |
+| CropAndKettle | 5,744,795 | 5,740,409 | −0.08% |
+
+It takes `crushPng` from about 12 to 95 ms per 16² texture and from 60 to 300 ms
+per 64² one, so the default mode does not use it.
+
+### Switches, off by default
+
+Web default plus the switches, `.mcpack` bytes. **None of the three has been
+tried in a Bedrock client.**
+
+| Pack | Off | `animationSheets` | `rootTextures` | `dropEnglishDuplicates` | All three |
+|---|---:|---:|---:|---:|---:|
+| Stellarity | 3,735,244 | 3,448,525 (−7.7%) | – | 3,672,592 (−1.7%) | 3,380,938 (−9.5%) |
+| packitriedtoconvert | 3,606,604 | 3,324,471 (−7.8%) | – | – | 3,295,489 (−8.6%) |
+| UltimateRPG | 406,111 | – | 388,418 (−4.4%) | – | 388,418 (−4.4%) |
+| CropAndKettle | 5,745,466 | 5,588,831 (−2.7%) | – | 5,731,359 (−0.2%) | 5,564,570 (−3.1%) |
+| resourcepack-66b2dcc | 807,641 | – | – | – | 788,483 (−2.4%) |
+| pack_3 | 663,690 | – | – | – | 656,835 (−1.0%) |
+
+"–" was not measured on its own.
+
+What the client has to do for each:
+
+- `animationSheets`: apply a render controller's `uv_anim` in an attachable.
+  Vanilla does it for entities, with the same `player_animated` material. That
+  material draws back faces, which the default one-sided material does not.
+- `rootTextures`: load a texture path without a folder.
+- `dropEnglishDuplicates`: show the en_US text for a key the player's language
+  lacks. Keys without one of the pack's own namespaces are always kept.
+
+Checks: `splitParts.mts --sheets` compares 3.3 million faces, same place and
+pixels; `verify.mts` with all three on is lossless for all six packs, five of
+them at maximum compression.

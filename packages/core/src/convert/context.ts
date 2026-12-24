@@ -78,6 +78,24 @@ export interface ConvertOptions {
    */
   splitAnimatedTextures: boolean;
   /**
+   * Untested in a Bedrock client (default false): keep all frames of an
+   * animated 3D item's texture on one sheet and move the UVs over it, instead
+   * of one file per frame. Uses vanilla's `player_animated` material, which is
+   * alpha-tested like the default one but also draws back faces.
+   */
+  animationSheets: boolean;
+  /**
+   * Untested in a Bedrock client (default false): put generated textures in the
+   * pack's root folder instead of `textures/`. Needs compactLayout.
+   */
+  rootTextures: boolean;
+  /**
+   * Untested in a Bedrock client (default false): leave out translations that
+   * equal the English one, relying on the client falling back to en_US for a
+   * key the player's language lacks. Needs optimizePack.
+   */
+  dropEnglishDuplicates: boolean;
+  /**
    * Lossless output optimization (default true): minify pack JSON and merge
    * byte-identical generated textures. Never changes what the client renders.
    */
@@ -173,6 +191,9 @@ export const DEFAULT_OPTIONS: Omit<ConvertOptions, "packName"> = {
   furnitureTransforms: {},
   maxAnimationFrames: 0,
   splitAnimatedTextures: true,
+  animationSheets: false,
+  rootTextures: false,
+  dropEnglishDuplicates: false,
   optimizePack: true,
   compactLayout: false,
   maxCompression: false,

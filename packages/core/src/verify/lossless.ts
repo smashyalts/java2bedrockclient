@@ -163,6 +163,8 @@ const TEXTURE_REF = /^textures\/[^"]+$/;
 export interface VerifyOptions {
   /** The optimized pack was built with compactLayout. */
   compactLayout?: boolean;
+  /** The optimized pack was built with dropEnglishDuplicates: a key it leaves out must equal en_US. */
+  englishFallback?: boolean;
   /**
    * Text shipped next to the pack that names definitions inside it (the Geyser
    * mappings). Ids found here must still exist, unchanged.
@@ -270,6 +272,11 @@ export function verifyLossless(ref: VirtualFs, opt: VirtualFs, options: VerifyOp
     }
 
     stats.bytesCompared++;
+    if (options.englishFallback === true && /^texts\/.*\.lang$/.test(path)) {
+      const detail = langDifference(ref.readText(path)!, opt.readText(path)!, opt.readText("texts/en_US.lang") ?? "");
+      if (detail !== undefined) issues.push({ kind: "bytes", path, detail });
+      continue;
+    }
     if (path.toLowerCase().endsWith(".ogg") && !bytesEqual(refBytes, optBytes)) {
       const identity = vorbisIdentity(refBytes);
       if (identity === undefined || identity !== vorbisIdentity(optBytes)) {
@@ -335,7 +342,8 @@ function removalAllowed(
  * names numbered. The definition files are replaced by one listing: the set of
  * distinct definitions, and by name those that `externalText` mentions.
  */
-function resolveLayout(vfs: VirtualFs, externalText: string): VirtualFs {
+function resolveLayout(pack: VirtualFs, externalText: string): VirtualFs {
+  const vfs = withTexturesFolder(pack);
   const out = new VirtualFs();
   const definitions = new Map<string, unknown>();
   const attachables: Record<string, unknown>[] = [];
@@ -397,11 +405,46 @@ function resolveLayout(vfs: VirtualFs, externalText: string): VirtualFs {
 }
 
 /**
+ * The pack with textures from its root folder (the rootTextures option) moved
+ * into `textures/`, references included, so the rest can treat both forms alike.
+ */
+function withTexturesFolder(vfs: VirtualFs): VirtualFs {
+  const moved = new Map<string, string>();
+  for (const path of vfs.list({ suffix: ".png" })) {
+    if (!path.includes("/") && !CONVENTION_FILES.includes(path)) moved.set(path.slice(0, -4), `textures/${path.slice(0, -4)}`);
+  }
+  if (moved.size === 0) return vfs;
+  const move = (v: unknown): unknown => {
+    if (typeof v === "string") return moved.get(v) ?? (v.endsWith(".png") && moved.has(v.slice(0, -4)) ? `textures/${v}` : v);
+    if (Array.isArray(v)) return v.map(move);
+    if (v !== null && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, move(x)]));
+    return v;
+  };
+  const out = new VirtualFs();
+  for (const path of vfs.list()) {
+    const value = path.endsWith(".json") ? parseLenientJson(vfs.readText(path)!) : undefined;
+    if (value !== undefined) out.writeJson(path, move(value));
+    else out.write(moved.has(path.slice(0, -4)) && path.endsWith(".png") ? `textures/${path}` : path, vfs.read(path)!);
+  }
+  return out;
+}
+
+/**
  * Numbers as the client holds them, in 32 bits: the compact layout leaves out
  * digits beyond that, and nothing else about a number may change.
  */
 function asFloats(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value, (_key, v: unknown) => (typeof v === "number" ? Math.fround(v) : v)));
+}
+
+/** First key a player would read differently, when keys missing from `optimized` come from `english`. */
+function langDifference(reference: string, optimized: string, english: string): string | undefined {
+  const parse = (text: string): Map<string, string> =>
+    new Map(text.split("\n").filter((l) => l !== "").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const [a, b, en] = [parse(reference), parse(optimized), parse(english)];
+  for (const [key, value] of a) if ((b.get(key) ?? en.get(key)) !== value) return `${key} reads differently`;
+  for (const key of b.keys()) if (!a.has(key)) return `${key} is not in the reference`;
+  return undefined;
 }
 
 /** Every string in any JSON that looks like a texture path, extension stripped. */

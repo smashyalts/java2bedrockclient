@@ -206,6 +206,13 @@ describe("flipbook item animation", () => {
     // The still texture equals frame 0 of both strips here, so it is shared.
     expect(atlases[2]).toBe(5);
 
+    // On sheets: the still texture, and one image each for three and five frames.
+    const sheets = readZip((await convertPack(zip, { packName: "Mixed", animationSheets: true })).mcpack);
+    expect(sheets.list({ prefix: "textures/geyser_custom/atlases/" })).toHaveLength(3);
+    const attachable = sheets.list({ prefix: "attachables/" }).map((p) => sheets.readText(p)!).join();
+    expect(attachable).toContain('"anim":"player_animated"');
+    packs.push(sheets, readZip((await convertPack(zip, { packName: "Mixed", animationSheets: true, compactLayout: true })).mcpack));
+
     const [stitched, ...others] = packs.map((p) => new DrawnFaces(p));
     const [item] = stitched!.animatedItems();
     expect(item).toBeDefined();
@@ -215,6 +222,37 @@ describe("flipbook item animation", () => {
       expect(faces).toHaveLength(3);
       for (const other of others) expect(other.at(item!, (tick + 0.5) / 20)).toEqual(faces);
     }
+  });
+
+  it("lays long animations out in columns, and falls back to files when a sheet would be too big", async () => {
+    const wand = (frames: number, size: number, material?: string) => {
+      const data = new Uint8Array(size * size * frames * 4).map((_, i) => (i % 4 === 3 ? 255 : (i / (size * size * 4)) | 0));
+      const zip = fixtureZip({
+        "pack.mcmeta": JSON.stringify({ pack: { pack_format: 15 } }),
+        "assets/minecraft/models/item/stick.json": JSON.stringify({
+          parent: "minecraft:item/handheld",
+          textures: { layer0: "minecraft:item/stick" },
+          overrides: [{ predicate: { custom_model_data: 1 }, model: "custom:item/wand" }],
+        }),
+        "assets/custom/models/item/wand.json": JSON.stringify(MODEL),
+        "assets/custom/textures/item/anim_body.png": new Uint8Array(encode({ width: size, height: size * frames, data, channels: 4 })),
+        "assets/custom/textures/item/anim_body.png.mcmeta": JSON.stringify({ animation: {} }),
+      });
+      const build = async (animationSheets: boolean) =>
+        readZip((await convertPack(zip, { packName: "p", animationSheets, ...(material ? { attachableMaterial: material } : {}) })).mcpack);
+      return { plain: build(false), sheets: build(true) };
+    };
+    const count = (p: { list(o: { prefix: string }): string[] }) => p.list({ prefix: "textures/geyser_custom/atlases/" }).length;
+
+    const long = wand(200, 16); // 200 × 16 px is over 2048, so two columns
+    const [a, b] = [new DrawnFaces(await long.plain), new DrawnFaces(await long.sheets)];
+    expect(count(await long.sheets)).toBe(1);
+    const [item] = a.animatedItems();
+    for (const tick of [0, 1, 2, 63, 64, 99, 100, 127, 128, 199, 200, 201]) {
+      expect(b.at(item!, (tick + 0.5) / 20)).toEqual(a.at(item!, (tick + 0.5) / 20));
+    }
+    expect(count(await wand(5, 1024).sheets)).toBe(5);
+    expect(count(await wand(3, 16, "entity").sheets)).toBe(3); // opaque: no matching vanilla material
   });
 
   it("honours per-frame time values in mcmeta", async () => {

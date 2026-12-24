@@ -228,6 +228,8 @@ export const optimizeStage: PipelineStage = {
       resounded++;
     }
 
+    if (ctx.options.dropEnglishDuplicates) dropEnglishDuplicates(ctx);
+
     // --- 3. Rewrite references (only when textures were merged). ---
     // JSON minification is already handled by the Bedrock VirtualFs's minify
     // mode when optimizePack is on — no need to re-parse/re-stringify here
@@ -310,6 +312,31 @@ export const optimizeStage: PipelineStage = {
     }
   },
 };
+
+/**
+ * Leaves out translations equal to the English one. Only for keys that carry
+ * one of the pack's own namespaces: a vanilla key missing here would show
+ * vanilla's translation, not this pack's English text.
+ */
+function dropEnglishDuplicates(ctx: ConversionContext): void {
+  const own = new Set(ctx.java.namespaces().filter((ns) => ns !== "minecraft"));
+  const lines = (path: string): string[] => (ctx.bedrock.readText(path) ?? "").split("\n").filter((l) => l !== "");
+  const english = new Set(lines("texts/en_US.lang"));
+  let dropped = 0;
+  for (const path of ctx.bedrock.list({ prefix: "texts/", suffix: ".lang" })) {
+    if (path === "texts/en_US.lang") continue;
+    const all = lines(path);
+    const kept = all.filter((l) => !english.has(l) || !l.slice(0, l.indexOf("=")).split(".").some((part) => own.has(part)));
+    // languages.json still lists the file, so it stays and is never empty.
+    if (kept.length === 0) kept.push(...all.slice(0, 1));
+    if (kept.length === all.length) continue;
+    ctx.bedrock.writeText(path, kept.join("\n") + "\n");
+    dropped += all.length - kept.length;
+  }
+  if (dropped > 0) {
+    ctx.report.approximated("lang", "texts/", `${dropped} translation(s) equal to English left out (experimental option)`);
+  }
+}
 
 function stripExt(path: string): string {
   return path.replace(/\.png$/, "");

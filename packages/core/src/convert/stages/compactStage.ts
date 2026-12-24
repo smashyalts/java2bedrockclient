@@ -8,6 +8,7 @@ export const compactStage: PipelineStage = {
     if (!ctx.options.optimizePack || !ctx.options.compactLayout) return;
     const stats = compactLayout(ctx.bedrock, {
       packName: ctx.options.packName,
+      rootTextures: ctx.options.rootTextures,
       externalText: JSON.stringify([ctx.geyserMappings, ctx.geyserBlocks, ctx.displayEntityMappings]),
     });
     if (stats.filesAfter === stats.filesBefore && stats.texturesRenamed === 0) return;

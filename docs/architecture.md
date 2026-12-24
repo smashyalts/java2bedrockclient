@@ -116,7 +116,8 @@ ModelEngine post-step, result assembly and zip writing. Planned extractions:
   oxipng pools spawn lazily, replace dead workers, and bound every job with a
   timeout. Lossless optimization is on by default: oxipng level 2 over every PNG
   plus `crushPng` on small images and glyph sheets (maxCompression raises oxipng to
-  level 4–6 and crushes images up to 512²) and `libdeflate-wasm` raw DEFLATE for
+  level 4–6, crushes images up to 512² and runs the best encodings of images
+  up to 256² through `image/deflateOptimal.ts`) and `libdeflate-wasm` raw DEFLATE for
   the zip (level 12), both single-threaded/WASM and
   GitHub-Pages compatible (see `docs/benchmarks.md`). Config zips are capped at
   16 files / 256 MB each / 512 MB aggregate before reading, passed by structured

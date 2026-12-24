@@ -26,6 +26,8 @@ export function buildItemAttachable(options: {
   extraTextures?: Record<string, string>;
   /** Extra geometry shortname → identifier entries (animated parts). */
   extraGeometry?: Record<string, string>;
+  /** Extra material shortname → material entries (animated parts). */
+  extraMaterials?: Record<string, string>;
   /** Custom render controller ids (flipbook); defaults to the vanilla item controller. */
   renderControllers?: string[];
 }): object {
@@ -39,6 +41,7 @@ export function buildItemAttachable(options: {
         materials: {
           default: options.material,
           ...(vanillaController ? { enchanted: options.material } : {}),
+          ...(options.extraMaterials ?? {}),
         },
         textures: {
           default: options.texture,
@@ -108,6 +111,45 @@ export function buildFlipbookRenderController(options: {
         textures: [
           `Array.frames[math.mod(math.floor(q.life_time * ${options.fps}), ${count})]`,
         ],
+      },
+    },
+  };
+}
+
+/** Vanilla's alpha-tested material that also applies a render controller's uv_anim. */
+export const UV_ANIM_MATERIAL = "player_animated";
+
+/**
+ * Render controller showing one cell at a time of a sheet that holds every
+ * frame, left to right and top to bottom. The geometry's UVs span one cell;
+ * the client multiplies them by `scale` and then adds `offset`.
+ */
+export function buildSheetRenderController(options: {
+  id: string;
+  geometryShortname: string;
+  materialShortname: string;
+  textureShortname: string;
+  frames: number;
+  fps: number;
+  columns: number;
+  rows: number;
+}): RenderControllerFile {
+  const { frames, fps, columns, rows } = options;
+  const frame = `math.mod(math.floor(q.life_time * ${fps}), ${frames})`;
+  return {
+    format_version: "1.10.0",
+    render_controllers: {
+      [options.id]: {
+        geometry: `Geometry.${options.geometryShortname}`,
+        materials: [{ "*": `Material.${options.materialShortname}` }],
+        textures: [`Texture.${options.textureShortname}`],
+        uv_anim: {
+          offset: [
+            columns === 1 ? "0.0" : `math.mod(${frame}, ${columns}) / ${columns}`,
+            columns === 1 ? `${frame} / ${rows}` : `math.floor(${frame} / ${columns}) / ${rows}`,
+          ],
+          scale: [`1.0 / ${columns}`, `1.0 / ${rows}`],
+        },
       },
     },
   };

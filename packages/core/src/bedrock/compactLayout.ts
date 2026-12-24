@@ -44,6 +44,8 @@ export interface CompactLayoutOptions {
    * inside it (Geyser mappings). Ids that occur in it are never changed.
    */
   externalText: string;
+  /** Put renamed textures in the pack's root folder instead of `textures/`. */
+  rootTextures?: boolean;
 }
 
 export interface CompactLayoutStats {
@@ -179,7 +181,7 @@ function rewriteLayout(vfs: VirtualFs, options: CompactLayoutOptions): CompactLa
   for (const path of vfs.list({ prefix: "textures/", suffix: ".png" })) {
     const from = path.slice(0, -4);
     if (isVanillaTexturePath(path) || embedded.has(from) || external.has(from)) continue;
-    const to = `textures/${tag}${(textureCount++).toString(36)}`;
+    const to = `${options.rootTextures === true ? "" : "textures/"}${tag}${(textureCount++).toString(36)}`;
     const meta = vfs.originOf(path);
     const bytes = vfs.read(path)!;
     vfs.delete(path);

@@ -2,9 +2,15 @@ import type { ConversionContext, PendingGeometry, PipelineStage } from "../conte
 import { buildAtlas } from "../../image/atlas.js";
 import { buildGeometry } from "../../bedrock/geometry.js";
 import { buildDisplayAnimations } from "../../bedrock/animations.js";
-import { buildFlipbookRenderController, buildItemAttachable, buildStaticRenderController } from "../../bedrock/attachable.js";
+import {
+  buildFlipbookRenderController,
+  buildItemAttachable,
+  buildSheetRenderController,
+  buildStaticRenderController,
+  UV_ANIM_MATERIAL,
+} from "../../bedrock/attachable.js";
 import { parseLenientJson } from "../../java/json.js";
-import { alphaBleed, settleModelTexture, decodeCached, decodePng, type RgbaImage } from "../../image/png.js";
+import { alphaBleed, blit, createImage, crop, settleModelTexture, decodeCached, decodePng, type RgbaImage } from "../../image/png.js";
 import { createEncodeQueue, type EncodeJob } from "../../image/encodeQueue.js";
 import { timeOp } from "../../report/timings.js";
 import { renderModelIcon } from "../../image/modelRender.js";
@@ -247,11 +253,34 @@ interface BakedPart {
   ids: Set<string>;
   /** Atlas of the first frame; every frame has the same layout. */
   atlas: ReturnType<typeof buildAtlas>;
-  /** Texture path per timeline slot (repeats when a frame is held). */
+  /** Texture path per timeline slot (repeats when a frame is held, or when all slots are on one sheet). */
   framePaths: string[];
+  /** Set when the slots are cells of one sheet instead of separate files. */
+  sheet?: SheetGrid;
   /** Slots the full animation needs, before maxAnimationFrames. */
   fullSlots: number;
   fps: number;
+}
+
+interface SheetGrid {
+  columns: number;
+  rows: number;
+}
+
+/** Largest animation sheet per side; every device Bedrock runs on takes this. */
+const MAX_SHEET_DIM = 2048;
+
+/**
+ * Grid for a sheet of `count` cells, or undefined when it would be too big.
+ * As few columns as fit: a frame then sits right below the one before it, close
+ * enough for deflate to find the repeat.
+ */
+function sheetGrid(count: number, width: number, height: number): SheetGrid | undefined {
+  for (let columns = 1; columns * width <= MAX_SHEET_DIM; columns *= 2) {
+    const rows = Math.ceil(count / columns);
+    if (rows * height <= MAX_SHEET_DIM) return { columns, rows };
+  }
+  return undefined;
 }
 
 /**
@@ -294,6 +323,21 @@ async function bakePart(
   // fps for the render controller; compensates when the timeline is subsampled.
   const fps = (timelineFrames * 20) / durationTicks;
 
+  const store = async (image: RgbaImage): Promise<string> => {
+    // Key on the dimensions too: two atlases can hold identical bytes at
+    // different shapes (a 2x8 and a 4x4 of the same flat colour), and the
+    // geometry is emitted with its own texture_width/height — reusing the other
+    // shape's PNG would make every UV sample the wrong region.
+    const hash = timeOp("atlas.hash", () => `${image.width}x${image.height}:${fastHash(image.data)}`);
+    let path = atlasCache.get(hash);
+    if (path === undefined) {
+      path = nextPath();
+      await enqueue({ path: path + ".png", image });
+      atlasCache.set(hash, path);
+    }
+    return path;
+  };
+
   const framePaths: string[] = [];
   let atlas!: ReturnType<typeof buildAtlas>;
   // Two-level dedup, cheapest first:
@@ -304,6 +348,16 @@ async function bakePart(
   //     still render identical atlases (repeated/interpolated source frames)
   //     and duplicates across models, skipping the encode.
   const selectionCache = new Map<string, string>();
+  // With animationSheets the slots become cells of one image, repeats included.
+  const wantsSheet =
+    ctx.options.animationSheets && timelineFrames > 1 && ctx.options.attachableMaterial.includes("alphatest");
+  let grid: SheetGrid | undefined;
+  let sheet: RgbaImage | undefined;
+  const cellOf = new Map<string, number>();
+  const cellAt = (slot: number): [number, number] => [
+    (slot % grid!.columns) * atlas.image.width,
+    Math.floor(slot / grid!.columns) * atlas.image.height,
+  ];
   for (let f = 0; f < timelineFrames; f++) {
     // Real time (ticks) this timeline slot represents.
     const ticks = (f * durationTicks) / timelineFrames;
@@ -316,6 +370,11 @@ async function bakePart(
       selection.push(`${id}:${idx}`);
     }
     const selKey = selection.join("|");
+    const drawn = cellOf.get(selKey);
+    if (sheet !== undefined && drawn !== undefined) {
+      blit(sheet, crop(sheet, ...cellAt(drawn), atlas.image.width, atlas.image.height), ...cellAt(f));
+      continue;
+    }
     const bySelection = f === 0 ? undefined : selectionCache.get(selKey);
     if (bySelection !== undefined) {
       framePaths.push(bySelection);
@@ -324,26 +383,23 @@ async function bakePart(
 
     const frameAtlas = buildAtlas(frameImages);
     settleModelTexture(frameAtlas.image, ctx.options.attachableMaterial);
-    if (f === 0) atlas = frameAtlas;
-
-    // Key on the dimensions too: two atlases can hold identical bytes at
-    // different shapes (a 2x8 and a 4x4 of the same flat colour), and the
-    // geometry is emitted with its own texture_width/height — reusing the other
-    // shape's PNG would make every UV sample the wrong region.
-    const hash = timeOp(
-      "atlas.hash",
-      () => `${frameAtlas.image.width}x${frameAtlas.image.height}:${fastHash(frameAtlas.image.data)}`,
-    );
-    let path = atlasCache.get(hash);
-    if (path === undefined) {
-      path = nextPath();
-      await enqueue({ path: path + ".png", image: frameAtlas.image });
-      atlasCache.set(hash, path);
+    if (f === 0) {
+      atlas = frameAtlas;
+      if (wantsSheet) grid = sheetGrid(timelineFrames, atlas.image.width, atlas.image.height);
+      if (grid !== undefined) sheet = createImage(grid.columns * atlas.image.width, grid.rows * atlas.image.height);
     }
+    if (sheet !== undefined) {
+      blit(sheet, frameAtlas.image, ...cellAt(f));
+      cellOf.set(selKey, f);
+      continue;
+    }
+
+    const path = await store(frameAtlas.image);
     selectionCache.set(selKey, path);
     framePaths.push(path);
   }
-  return { ids: new Set(textures.keys()), atlas, framePaths, fullSlots, fps };
+  if (sheet !== undefined) framePaths.push(...new Array<string>(timelineFrames).fill(await store(sheet)));
+  return { ids: new Set(textures.keys()), atlas, framePaths, sheet: grid, fullSlots, fps };
 }
 
 /**
@@ -551,6 +607,7 @@ async function convertModel(
   let renderControllers: string[] | undefined;
   let extraTextures: Record<string, string> | undefined;
   let extraGeometry: Record<string, string> | undefined;
+  const extraMaterials = parts.some((p) => p.sheet !== undefined) ? { anim: UV_ANIM_MATERIAL } : undefined;
   if (isAnimated) {
     renderControllers = [];
     extraTextures = {};
@@ -571,7 +628,17 @@ async function convertModel(
       if (i > 0) extraGeometry[`a${i}`] = partGeometryIds[i]!;
       renderControllers.push(id);
       const file =
-        shortnames.length > 1
+        part.sheet !== undefined
+          ? buildSheetRenderController({
+              id,
+              geometryShortname: i === 0 ? "default" : `a${i}`,
+              materialShortname: "anim",
+              textureShortname: shortnames[0]!,
+              frames: shortnames.length,
+              fps: part.fps,
+              ...part.sheet,
+            })
+        : shortnames.length > 1
           ? buildFlipbookRenderController({
               id,
               frameShortnames: shortnames,
@@ -679,6 +746,7 @@ async function convertModel(
         animations: anims.refs,
         extraTextures,
         extraGeometry,
+        extraMaterials,
         renderControllers,
       }),
     );

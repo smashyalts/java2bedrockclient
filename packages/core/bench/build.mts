@@ -1,5 +1,5 @@
 // One measured conversion, run in its own process so peak RSS is per build.
-// Usage: node <flags> build.mts <pack.zip> [--no-opt] [--max] [--oxipng] [--oxipng-level 2] [--compact] [--libdeflate] [--out file.mcpack]
+// Usage: node <flags> build.mts <pack.zip> [--no-opt] [--max] [--oxipng] [--oxipng-level 2] [--compact] [--libdeflate] [--sheets] [--root-textures] [--drop-english] [--out file.mcpack]
 // Prints one JSON line: wall time, peak RSS, output size/hash, per-type histogram.
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +28,9 @@ const result = await convertPack(bytes, {
   // Level 2 is what the web app runs by default.
   ...(flag("--oxipng") ? { recompressor: await createOxipngRecompressor(Number(value("--oxipng-level") ?? 4)) } : {}),
   compactLayout: flag("--compact"),
+  animationSheets: flag("--sheets"),
+  rootTextures: flag("--root-textures"),
+  dropEnglishDuplicates: flag("--drop-english"),
   ...(flag("--libdeflate") ? { zipDeflater: await loadLibdeflate() } : {}),
   ...(buildTime !== undefined ? { buildTime: Number(buildTime) } : {}),
 });
