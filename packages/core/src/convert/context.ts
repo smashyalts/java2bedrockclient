@@ -72,6 +72,12 @@ export interface ConvertOptions {
    */
   maxAnimationFrames: number;
   /**
+   * Draw each animated texture of a 3D item as its own part (default true), so
+   * a frame ships that texture alone. False stitches the whole model into one
+   * atlas per frame, which looks the same and can be ten times larger.
+   */
+  splitAnimatedTextures: boolean;
+  /**
    * Lossless output optimization (default true): minify pack JSON and merge
    * byte-identical generated textures. Never changes what the client renders.
    */
@@ -166,6 +172,7 @@ export const DEFAULT_OPTIONS: Omit<ConvertOptions, "packName"> = {
   furnitureItems: [],
   furnitureTransforms: {},
   maxAnimationFrames: 0,
+  splitAnimatedTextures: true,
   optimizePack: true,
   compactLayout: false,
   maxCompression: false,

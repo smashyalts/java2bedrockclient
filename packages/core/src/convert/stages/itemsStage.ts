@@ -8,7 +8,7 @@ import {
 import { resolveModel, spriteLayers, inferHostItemFromModel, type ResolvedModel } from "../../resolve/modelResolver.js";
 import { inferHostItemFromDefinition } from "../../java/definitionHost.js";
 import { parseResourceLocation } from "../../java/javaPack.js";
-import { alphaBleed, cloneImage, compositeLayers, decodeCached, firstFrame, tint, type RgbaImage } from "../../image/png.js";
+import { alphaBleed, settleModelTexture, cloneImage, compositeLayers, decodeCached, firstFrame, tint, type RgbaImage } from "../../image/png.js";
 import { createEncodeQueue, type EncodeJob } from "../../image/encodeQueue.js";
 import { buildGeometry } from "../../bedrock/geometry.js";
 import { buildDisplayAnimations } from "../../bedrock/animations.js";
@@ -386,7 +386,7 @@ function emitHeldSpriteAnimation(
       height: size,
       data: anim.strip.data.slice(i * size * size * 4, (i + 1) * size * size * 4),
     };
-    alphaBleed(frame);
+    settleModelTexture(frame, ctx.options.attachableMaterial);
     encodeJobs.push({ path: `${frameBase}_${slot}.png`, image: frame });
     if (slot > 0) {
       extraTextures[`frame${slot}`] = `${frameBase}_${slot}`;
@@ -430,7 +430,7 @@ function emitHeldSpriteAnimation(
       geometry: geometryId,
       animations: anims.refs,
       extraTextures,
-      renderController,
+      renderControllers: [renderController],
     }),
   );
   return `held animation: ${frames.length} frames @ ${fps.toFixed(1)} fps (icon stays first-frame)`;

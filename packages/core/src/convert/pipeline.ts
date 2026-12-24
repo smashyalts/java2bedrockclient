@@ -189,6 +189,7 @@ export async function convertPack(
     ),
     configZipProvided: options?.configZipProvided ?? parsedConfig !== undefined,
     maxAnimationFrames: options?.maxAnimationFrames ?? DEFAULT_OPTIONS.maxAnimationFrames,
+    splitAnimatedTextures: options?.splitAnimatedTextures ?? DEFAULT_OPTIONS.splitAnimatedTextures,
     optimizePack: options?.optimizePack ?? DEFAULT_OPTIONS.optimizePack,
     compactLayout: options?.compactLayout ?? DEFAULT_OPTIONS.compactLayout,
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,

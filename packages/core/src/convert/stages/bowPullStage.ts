@@ -11,7 +11,7 @@ import {
   type ResolvedModel,
 } from "../../resolve/modelResolver.js";
 import {
-  alphaBleed,
+  alphaBleed, settleModelTexture,
   compositeLayers,
   decodeCached,
   encodePng,
@@ -342,7 +342,7 @@ function buildGeometryBow(
     }
 
     const atlas = buildAtlas(images);
-    alphaBleed(atlas.image);
+    settleModelTexture(atlas.image, ctx.options.attachableMaterial);
     const atlasPath = `textures/geyser_custom/bow_${name}_${stage.shortname}`;
     ctx.bedrock.write(atlasPath + ".png", encodePng(atlas.image));
     textureMap[stage.shortname] = atlasPath;

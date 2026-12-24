@@ -27,7 +27,7 @@ interface BedrockCube {
 }
 
 export interface GeometryBuild {
-  geometry: object;
+  geometry: { format_version: string; "minecraft:geometry": object[] };
   /** True if any face used a UV rotation (requires newer format on the client). */
   usedUvRotation: boolean;
 }
@@ -52,6 +52,12 @@ export function buildGeometry(
      * untouched.
      */
     flipFacing?: boolean;
+    /**
+     * Leave out cubes that end up with no face. Used when a model is split into
+     * several geometries: each is built from every element, so the facing flip
+     * and the visible bounds match across them, and then keeps its own faces.
+     */
+    dropEmptyCubes?: boolean;
   },
 ): GeometryBuild {
   let usedUvRotation = false;
@@ -91,6 +97,8 @@ export function buildGeometry(
     for (const faceName of ["north", "south", "east", "west", "up", "down"] as JavaFaceName[]) {
       const face = element.faces?.[faceName];
       if (face === undefined) continue;
+      // A plane's four edge faces have no area and never draw a pixel.
+      if (faceArea(faceName, element.from, element.to) === 0) continue;
       const placement = faceTexture(element, faceName);
       if (placement === undefined) continue;
 
@@ -160,13 +168,23 @@ export function buildGeometry(
           },
           { name: BONE_X, parent: BONE_ROOT, pivot: [0, 8, 0] },
           { name: BONE_Y, parent: BONE_X, pivot: [0, 8, 0] },
-          { name: BONE_Z, parent: BONE_Y, pivot: [0, 8, 0], cubes },
+          {
+            name: BONE_Z,
+            parent: BONE_Y,
+            pivot: [0, 8, 0],
+            cubes: options?.dropEmptyCubes === true ? cubes.filter((c) => Object.keys(c.uv).length > 0) : cubes,
+          },
         ],
       },
     ],
   };
 
   return { geometry, usedUvRotation };
+}
+
+function faceArea(face: JavaFaceName, from: number[], to: number[]): number {
+  const [x, y, z] = [0, 1, 2].map((i) => to[i]! - from[i]!) as [number, number, number];
+  return face === "north" || face === "south" ? x * y : face === "east" || face === "west" ? z * y : x * z;
 }
 
 /**

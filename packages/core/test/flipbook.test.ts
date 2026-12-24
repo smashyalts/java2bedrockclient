@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { zipSync } from "fflate";
 import { encode } from "fast-png";
+import { DrawnFaces } from "../src/verify/drawnFaces.js";
 import { convertPack, readZip } from "../src/index.js";
 
 /** Vertical strip: N 16x16 frames, each a solid colour. */
@@ -112,14 +113,21 @@ describe("flipbook item animation", () => {
 
     const out = readZip(result.mcpack);
     // Blended intermediates exist; the two halfway blends are identical, so
-    // frame 3 dedupes onto frame 1's atlas.
+    // slot 3 reuses slot 1's texture.
     expect(out.has("textures/geyser_custom/atlases/custom_item_lerp_wand_f1.png")).toBe(true);
     expect(out.has("textures/geyser_custom/atlases/custom_item_lerp_wand_f2.png")).toBe(true);
     expect(out.has("textures/geyser_custom/atlases/custom_item_lerp_wand_f3.png")).toBe(false);
     const attachable = JSON.parse(out.readText("attachables/geyser_custom/custom_item_lerp_wand.json")!);
-    expect(attachable["minecraft:attachable"].description.textures.frame3).toBe(
-      "textures/geyser_custom/atlases/custom_item_lerp_wand_f1",
+    expect(attachable["minecraft:attachable"].description.textures.frame3).toBeUndefined();
+    const rc = JSON.parse(
+      out.readText("render_controllers/geyser_custom/custom_item_lerp_wand.render_controllers.json")!,
     );
+    expect(rc.render_controllers["controller.render.gc_custom_item_lerp_wand"].arrays.textures["Array.frames"]).toEqual([
+      "Texture.default",
+      "Texture.frame1",
+      "Texture.frame2",
+      "Texture.frame1",
+    ]);
   });
 
   it("plays multi-strip items at correct per-texture speeds (no 2x bug)", async () => {
@@ -154,11 +162,59 @@ describe("flipbook item animation", () => {
     const rc = JSON.parse(
       out.readText("render_controllers/geyser_custom/custom_item_dual.render_controllers.json")!,
     );
-    const controller = rc.render_controllers["controller.render.gc_custom_item_dual"];
-    // timeline = longest cycle (4 ticks) on 1-tick grid = 4 slots at 20 fps —
-    // NOT the fast texture's rate applied to everything.
-    expect(controller.arrays.textures["Array.frames"]).toHaveLength(4);
-    expect(controller.textures[0]).toContain("q.life_time * 20");
+    // Each strip has its own controller and clock: the fast one at 20 fps, the
+    // slow one at 10, NOT the fast texture's rate applied to everything.
+    const fast = rc.render_controllers["controller.render.gc_custom_item_dual"];
+    expect(fast.geometry).toBe("Geometry.default");
+    expect(fast.textures[0]).toBe("Array.frames[math.mod(math.floor(q.life_time * 20), 2)]");
+    const slow = rc.render_controllers["controller.render.gc_custom_item_dual.a1"];
+    expect(slow.geometry).toBe("Geometry.a1");
+    expect(slow.textures[0]).toBe("Array.frames[math.mod(math.floor(q.life_time * 10), 2)]");
+  });
+
+  it("ships only the animated texture per frame, and draws the same as a stitched atlas", async () => {
+    // A still handle with two strips whose lengths share no factor: stitched,
+    // that is 15 whole atlases; split, 1 still texture and 3 + 5 frames.
+    const face = (texture: string, uv = [0, 0, 16, 16]) => ({ uv, texture });
+    const zip = fixtureZip({
+      "pack.mcmeta": JSON.stringify({ pack: { pack_format: 15 } }),
+      "assets/minecraft/models/item/crossbow.json": JSON.stringify({
+        textures: { layer0: "minecraft:item/crossbow" },
+        overrides: [{ predicate: { custom_model_data: 1 }, model: "custom:item/mixed" }],
+      }),
+      "assets/custom/models/item/mixed.json": JSON.stringify({
+        textures: { still: "custom:item/still", a: "custom:item/three", b: "custom:item/five" },
+        elements: [
+          { from: [7, 0, 7], to: [9, 10, 9], faces: { north: face("#still"), east: face("#a", [2, 3, 8, 9]) } },
+          { from: [1, 10, 5], to: [15, 16, 5], faces: { north: face("#b"), up: face("#b") } },
+        ],
+      }),
+      "assets/custom/textures/item/still.png": strip(1),
+      "assets/custom/textures/item/three.png": strip(3),
+      "assets/custom/textures/item/three.png.mcmeta": JSON.stringify({ animation: { frametime: 2 } }),
+      "assets/custom/textures/item/five.png": strip(5),
+      "assets/custom/textures/item/five.png.mcmeta": JSON.stringify({ animation: { frametime: 2 } }),
+    });
+    const packs = [];
+    for (const splitAnimatedTextures of [false, true]) {
+      for (const compactLayout of [false, true]) {
+        packs.push(readZip((await convertPack(zip, { packName: "Mixed", splitAnimatedTextures, compactLayout })).mcpack));
+      }
+    }
+    const atlases = packs.map((p) => p.list({ prefix: "textures/geyser_custom/atlases/" }).length);
+    expect(atlases[0]).toBe(15);
+    // The still texture equals frame 0 of both strips here, so it is shared.
+    expect(atlases[2]).toBe(5);
+
+    const [stitched, ...others] = packs.map((p) => new DrawnFaces(p));
+    const [item] = stitched!.animatedItems();
+    expect(item).toBeDefined();
+    for (let tick = 0; tick < 40; tick++) {
+      const faces = stitched!.at(item!, (tick + 0.5) / 20);
+      // The plane's `up` face has no area, so it is left out.
+      expect(faces).toHaveLength(3);
+      for (const other of others) expect(other.at(item!, (tick + 0.5) / 20)).toEqual(faces);
+    }
   });
 
   it("honours per-frame time values in mcmeta", async () => {

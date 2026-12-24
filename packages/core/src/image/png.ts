@@ -826,6 +826,21 @@ export function alphaBleed(image: RgbaImage): void {
   }
 }
 
+/**
+ * Settle the colour under fully transparent pixels of a texture that a model
+ * samples. Bedrock's entity materials sample the nearest pixel, never a blend
+ * of neighbours, and the alpha-tested and alpha-blended ones do not draw a
+ * transparent pixel, so its colour is cleared: up to a quarter of the PNG.
+ * Any other material could show it, so there it is bled as for icons.
+ */
+export function settleModelTexture(image: RgbaImage, material: string): void {
+  if (!/alphatest|alphablend/.test(material)) return alphaBleed(image);
+  const { data } = image;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) data[i] = data[i + 1] = data[i + 2] = 0;
+  }
+}
+
 /** Copy a rectangular region out of an image. */
 export function crop(image: RgbaImage, x: number, y: number, w: number, h: number): RgbaImage {
   const out = createImage(w, h);
