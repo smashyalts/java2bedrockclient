@@ -319,6 +319,17 @@ best one up to 256². `.mcpack` bytes at maximum compression:
 It takes `crushPng` from about 12 to 95 ms per 16² texture and from 60 to 300 ms
 per 64² one, so the default mode does not use it.
 
+Java pack optimizer, which always uses the full search (`java.mts`, 0 issues):
+
+| Pack | Before | Now | Δ against the original |
+|---|---:|---:|---:|
+| pack_3 | 913,655 | 911,964 | −25.5% |
+| resourcepack-66b2dcc | 1,302,136 | 1,297,328 | −32.6% |
+| UltimateRPG | 2,384,504 | 2,359,951 | −24.9% |
+| Stellarity | 4,468,325 | 4,465,056 | −15.1% |
+| packitriedtoconvert | 4,842,795 | 4,828,457 | −29.5% |
+| CropAndKettle | 7,641,457 | 7,638,612 | −1.1% |
+
 ### Switches, off by default
 
 Web default plus the switches, `.mcpack` bytes. **None of the three has been
