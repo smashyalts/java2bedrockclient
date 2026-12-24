@@ -19,7 +19,7 @@ packages/core (pure: no node:, no process, one public entry src/index.ts)
   modelengine/ .bbmodel → GeyserModelEngine input bundle
   report/    sanitised report sink, timings
   policy.ts  DEFAULT_LIMITS / Limits / resolveLimits
-  convert/   context, pipeline orchestration, 14 stages
+  convert/   context, pipeline orchestration, 15 stages
   verify/    lossless verifier (oracle for the optimizer)
 apps/web     React + Vite; conversion in a Web Worker; encode/zopfli worker pools
 apps/api     Node HTTP adapter; bounded pool of long-lived forked converter children
@@ -184,3 +184,9 @@ Ordered by leverage; each is independently shippable:
   report entry (see README Limitations).
 - Optimizer changes only what the client cannot see; `verify/lossless.ts`
   compares optimizer-on vs optimizer-off and fails closed on unverifiable input.
+- `compactStage` runs last. It renames and merges files inside the pack only: ids
+  that the Geyser mappings mention, vanilla texture paths and public item
+  identifiers keep their names. Names start with a tag derived from the pack
+  name, because equal paths override each other when a client stacks two packs.
+- `java/optimizeJavaPack.ts` never renames or merges: Java finds assets by path.
+  `verifyJavaPack` checks its output.

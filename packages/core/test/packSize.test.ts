@@ -1,0 +1,309 @@
+import fs from "node:fs";
+import { describe, expect, it } from "vitest";
+import { zipSync, zlibSync } from "fflate";
+import { encode } from "fast-png";
+import { convertPack, optimizeJavaPack, readZip } from "../src/index.js";
+import { optimizeOgg, vorbisIdentity } from "../src/audio/vorbis.js";
+import { compactLayout, layoutTag } from "../src/bedrock/compactLayout.js";
+import { isVanillaTexturePath } from "../src/bedrock/vanillaTextureRoots.js";
+import { decodePng, readPngHeader } from "../src/image/png.js";
+import { crushPng } from "../src/image/pngCrush.js";
+import { VirtualFs } from "../src/io/vfs.js";
+import { minifyJsonText } from "../src/java/minifyJson.js";
+import { verifyJavaPack, verifyLosslessPacks } from "../src/verify/lossless.js";
+
+const zlib = (data: Uint8Array): Uint8Array => zlibSync(data, { level: 9 });
+const tone = new Uint8Array(fs.readFileSync(new URL("./fixtures/tone.ogg", import.meta.url)));
+
+function png(width: number, height: number, pixel: (x: number, y: number) => number[]): Uint8Array {
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) data.set(pixel(x, y), (y * width + x) * 4);
+  return new Uint8Array(encode({ width, height, data, channels: 4 }));
+}
+
+const colourful = (seed: number): Uint8Array => png(16, 16, (x, y) => [x * 15, y * 15, (seed * 40) & 255, 255]);
+
+function zipOf(files: Record<string, Uint8Array | string>): Uint8Array {
+  return zipSync(
+    Object.fromEntries(
+      Object.entries(files).map(([path, v]) => [path, typeof v === "string" ? new TextEncoder().encode(v) : v]),
+    ),
+  );
+}
+
+describe("compact layout", () => {
+  const geometry = (id: string, width: number): string =>
+    JSON.stringify({
+      format_version: "1.16.0",
+      "minecraft:geometry": [{ description: { identifier: id, texture_width: width }, bones: [{ name: "b" }] }],
+    });
+  const attachable = (n: number): string =>
+    JSON.stringify({
+      format_version: "1.10.0",
+      "minecraft:attachable": {
+        description: {
+          identifier: `geyser_custom:item_${n}`,
+          textures: { default: `textures/geyser_custom/item_${n}` },
+          geometry: { default: `geometry.geyser_custom.item_${n}` },
+          animations: { hold: `animation.geyser_custom.item_${n}.hold` },
+          scripts: { animate: [{ hold: "context.is_first_person" }] },
+        },
+      },
+    });
+
+  function sample(): VirtualFs {
+    const vfs = new VirtualFs();
+    for (const n of [1, 2, 3]) {
+      vfs.write(`textures/geyser_custom/item_${n}.png`, colourful(n));
+      vfs.writeText(`attachables/item_${n}.json`, attachable(n));
+      // 1 and 2 share a geometry; 3 differs.
+      vfs.writeText(`models/entity/item_${n}.geo.json`, geometry(`geometry.geyser_custom.item_${n}`, n === 3 ? 32 : 16));
+      vfs.writeText(
+        `animations/item_${n}.animation.json`,
+        JSON.stringify({ format_version: "1.8.0", animations: { [`animation.geyser_custom.item_${n}.hold`]: { loop: n } } }),
+      );
+    }
+    vfs.write("textures/items/stick.png", colourful(9));
+    return vfs;
+  }
+
+  it("shortens names, merges files and keeps every reference resolvable", () => {
+    const vfs = sample();
+    const stats = compactLayout(vfs, { packName: "P", externalText: "" });
+    const tag = layoutTag("P");
+
+    expect(vfs.has("textures/items/stick.png")).toBe(true); // overrides a vanilla texture by path
+    const geoFiles = vfs.list({ prefix: "models/" });
+    expect(geoFiles).toEqual([`models/entity/${tag}0.geo.json`]);
+    expect(vfs.list({ prefix: "animations/" })).toHaveLength(1);
+    expect(stats.duplicatesMerged).toBe(1);
+
+    const geoIds = JSON.parse(vfs.readText(geoFiles[0]!)!)["minecraft:geometry"].map(
+      (g: { description: { identifier: string } }) => g.description.identifier,
+    );
+    const animations = JSON.parse(vfs.readText(vfs.list({ prefix: "animations/" })[0]!)!).animations;
+    const attachables = vfs.list({ prefix: "attachables/" });
+    expect(attachables).toHaveLength(3);
+    for (const path of attachables) {
+      const { description } = JSON.parse(vfs.readText(path)!)["minecraft:attachable"];
+      const n = Number(description.identifier.slice(-1)); // the public id is untouched
+      expect(vfs.read(`${description.textures.default}.png`)).toEqual(colourful(n));
+      expect(geoIds).toContain(description.geometry.default);
+      const [local] = Object.keys(description.scripts.animate[0]);
+      expect(animations[description.animations[local!]]).toEqual({ loop: n });
+    }
+  });
+
+  it("keeps ids and paths that something outside the pack names", () => {
+    const vfs = sample();
+    compactLayout(vfs, {
+      packName: "P",
+      externalText: '{"geometry":"geometry.geyser_custom.item_3","texture":"textures/geyser_custom/item_1"}',
+    });
+    expect(vfs.has("textures/geyser_custom/item_1.png")).toBe(true);
+    expect(vfs.has("textures/geyser_custom/item_2.png")).toBe(false);
+    expect(vfs.readText(vfs.list({ prefix: "models/" })[0]!)!).toContain("geometry.geyser_custom.item_3");
+  });
+
+  it("leaves the pack untouched when it fails halfway", () => {
+    const vfs = sample();
+    const files = (): [string, string][] => vfs.list().map((p) => [p, Buffer.from(vfs.read(p)!).toString("base64")]);
+    const before = files();
+    const writeText = vfs.writeText.bind(vfs);
+    let writes = 0;
+    vfs.writeText = (...args) => {
+      if (++writes === 3) throw new Error("disk on fire");
+      writeText(...args);
+    };
+    expect(() => compactLayout(vfs, { packName: "P", externalText: "" })).toThrow("disk on fire");
+    expect(files().sort()).toEqual(before.sort());
+  });
+
+  it("gives two packs different names so they can be stacked", () => {
+    const names = (packName: string): string[] => {
+      const vfs = sample();
+      compactLayout(vfs, { packName, externalText: "" });
+      return vfs.list().filter((p) => p !== "textures/items/stick.png");
+    };
+    const second = new Set(names("Second"));
+    expect(names("First").filter((p) => second.has(p))).toEqual([]);
+  });
+
+  const javaPack = zipOf({
+    "pack.mcmeta": JSON.stringify({ pack: { pack_format: 15 } }),
+    "assets/minecraft/models/item/stick.json": JSON.stringify({
+      parent: "minecraft:item/generated",
+      textures: { layer0: "minecraft:item/stick" },
+      overrides: [1, 2, 3, 4].map((n) => ({ predicate: { custom_model_data: n }, model: `c:item/m${n}` })),
+    }),
+    ...Object.fromEntries(
+      [1, 2, 3, 4].flatMap((n) => [
+        [
+          `assets/c/models/item/m${n}.json`,
+          n < 3
+            ? JSON.stringify({ parent: "minecraft:item/generated", textures: { layer0: `c:item/m${n}` } })
+            : JSON.stringify({
+                textures: { "0": `c:item/m${n}` },
+                elements: [{ from: [0, 0, 0], to: [n, 8, 8], faces: { north: { uv: [0, 0, 16, 16], texture: "#0" } } }],
+              }),
+        ],
+        [`assets/c/textures/item/m${n}.png`, colourful(n)],
+      ]),
+    ),
+  });
+
+  it("converts to the same content, smaller, with the same mappings", async () => {
+    const base = { packName: "Compact", buildTime: 1_700_000_000 };
+    const reference = await convertPack(javaPack, { ...base, optimizePack: false });
+    const readable = await convertPack(javaPack, base);
+    const compact = await convertPack(javaPack, { ...base, compactLayout: true });
+    expect(compact.geyserMappings).toEqual(readable.geyserMappings);
+    expect(compact.mcpack.length).toBeLessThan(readable.mcpack.length);
+    const check = verifyLosslessPacks(reference.mcpack, compact.mcpack, {
+      compactLayout: true,
+      externalText: compact.geyserMappings ?? "",
+    });
+    expect(check.issues).toEqual([]);
+  });
+
+  it("is refused by the verifier when a reference points at the wrong texture", async () => {
+    const base = { packName: "Compact", buildTime: 1_700_000_000 };
+    const reference = await convertPack(javaPack, { ...base, optimizePack: false });
+    const compact = await convertPack(javaPack, { ...base, compactLayout: true });
+    const vfs = readZip(compact.mcpack);
+    const attachables = vfs.list({ prefix: "attachables/" });
+    expect(attachables.length).toBeGreaterThan(1);
+    const textureOf = (path: string): string => /"textures\/[^"]+"/.exec(vfs.readText(path)!)![0];
+    const [a, b] = attachables as [string, string];
+    const wrong = vfs.readText(a)!.replaceAll(textureOf(a), textureOf(b));
+    expect(wrong).not.toBe(vfs.readText(a));
+    vfs.writeText(a, wrong);
+    const tampered = zipSync(Object.fromEntries(vfs.list().map((p) => [p, vfs.read(p)!])));
+    const check = verifyLosslessPacks(reference.mcpack, tampered, {
+      compactLayout: true,
+      externalText: compact.geyserMappings ?? "",
+    });
+    expect(check.issues.length).toBeGreaterThan(0);
+  });
+});
+
+describe("vanilla texture paths", () => {
+  it("only counts folders vanilla really has", () => {
+    expect(isVanillaTexturePath("textures/items/stick.png")).toBe(true);
+    expect(isVanillaTexturePath("textures/items/spear/x.png")).toBe(true);
+    expect(isVanillaTexturePath("textures/items/my_plugin/x.png")).toBe(false);
+  });
+});
+
+describe("crushPng", () => {
+  const cases: Record<string, Uint8Array> = {
+    "few colours": png(32, 32, (x, y) => ((x >> 2) + (y >> 3)) % 3 === 0 ? [200, 30, 40, 255] : [20, 30, 240, 255]),
+    "translucent palette": png(16, 16, (x, y) => [x * 10, 80, 90, y < 4 ? 0 : y < 8 ? 100 : 255]),
+    "hidden colour under transparency": png(16, 16, (x, y) => (x < 8 ? [x * 9, y * 9, 7, 0] : [1, 2, 3, 255])),
+    greyscale: png(16, 16, (x, y) => [x * y, x * y, x * y, 255]),
+    "grey with alpha": png(20, 20, (x, y) => [x * 12, x * 12, x * 12, y * 12]),
+    "true colour": png(40, 40, (x, y) => [x * 6, y * 6, (x * y) & 255, 255]),
+    "true colour with alpha": png(40, 40, (x, y) => [x * 6, y * 6, (x * y) & 255, (x + y) * 3]),
+  };
+  for (const [name, input] of Object.entries(cases)) {
+    it(`keeps every pixel: ${name}`, () => {
+      const out = crushPng(input, zlib);
+      expect(out!.length).toBeLessThan(input.length);
+      expect(decodePng(out!).data).toEqual(decodePng(input).data);
+    });
+  }
+
+  it("returns undefined when nothing gets smaller", () => {
+    const small = crushPng(cases["few colours"]!, zlib)!;
+    expect(crushPng(small, zlib)).toBeUndefined();
+    expect(crushPng(png(1, 1, () => [5, 6, 7, 8]), zlib)).toBeUndefined();
+  });
+
+  it("leaves 16-bit images alone", () => {
+    const data = new Uint16Array(8 * 8 * 4).map((_, i) => i * 251);
+    expect(crushPng(new Uint8Array(encode({ width: 8, height: 8, data, channels: 4, depth: 16 })), zlib)).toBeUndefined();
+  });
+});
+
+describe("optimizeOgg", () => {
+  it("shrinks a sound and keeps its audio", () => {
+    const out = optimizeOgg(tone)!;
+    expect(out.length).toBeLessThan(tone.length);
+    expect(vorbisIdentity(out)).toBe(vorbisIdentity(tone));
+    expect(vorbisIdentity(tone)).toBeDefined();
+  });
+
+  it("returns undefined for anything it cannot read", () => {
+    expect(optimizeOgg(new Uint8Array(0))).toBeUndefined();
+    expect(optimizeOgg(new TextEncoder().encode("OggS but not really"))).toBeUndefined();
+    expect(optimizeOgg(tone.subarray(0, tone.length >> 1))).toBeUndefined();
+    const damaged = tone.slice();
+    damaged[tone.length >> 1]! ^= 0x55;
+    expect(optimizeOgg(damaged)).toBeUndefined();
+  });
+});
+
+describe("minifyJsonText", () => {
+  it("drops whitespace and comments, never a token", () => {
+    expect(minifyJsonText('{\n  "a" : [ 1.0, 1e5 ], // note\n  "b": "x  // y"\n}\n')).toBe('{"a":[1.0,1e5],"b":"x  // y"}');
+  });
+  it("keeps duplicate keys and big numbers as written", () => {
+    expect(minifyJsonText('{ "a": 1, "a": 12345678901234567890 }')).toBe('{"a":1,"a":12345678901234567890}');
+  });
+});
+
+describe("optimizeJavaPack", () => {
+  const greyPng = png(16, 16, (x) => [x * 16, x * 16, x * 16, 255]);
+  const files = (packFormat: number): Record<string, Uint8Array | string> => ({
+    "pack.mcmeta": JSON.stringify({ pack: { pack_format: packFormat, description: "§aHi" } }, null, 2),
+    "assets/c/models/item/a.json": JSON.stringify({ parent: "item/generated", textures: { layer0: "c:item/a" } }, null, 4),
+    "assets/c/textures/item/a.png": greyPng,
+    "assets/minecraft/textures/entity/banner/base.png": greyPng,
+    "assets/c/sounds/tone.ogg": tone,
+    "assets/c/shaders/core/x.fsh": "#version 150\nvoid main() {}\n",
+    "assets/.DS_Store": "junk",
+  });
+
+  it("returns the same pack, smaller", async () => {
+    const input = zipOf(files(34));
+    const { zip, report } = await optimizeJavaPack(input);
+    expect(zip.length).toBeLessThan(input.length);
+    expect(report.bytesAfter).toBe(zip.length);
+    expect(report.removed).toEqual(["assets/.DS_Store"]);
+    expect(report.sounds.changed).toBe(1);
+    expect(verifyJavaPack(input, zip, report.removed)).toEqual([]);
+    expect(readZip(zip).list().sort()).toEqual(Object.keys(files(34)).filter((p) => !p.endsWith(".DS_Store")).sort());
+  });
+
+  it("is stable, so the pack's SHA-1 only changes when the pack does", async () => {
+    const input = zipOf(files(34));
+    const first = await optimizeJavaPack(input);
+    expect((await optimizeJavaPack(input)).zip).toEqual(first.zip);
+  });
+
+  it("keeps the colour type where the game depends on it", async () => {
+    const colourType = async (packFormat: number, path: string): Promise<number | undefined> =>
+      readPngHeader(readZip((await optimizeJavaPack(zipOf(files(packFormat)))).zip).read(path)!)?.colorType;
+    const original = readPngHeader(greyPng)!.colorType;
+    expect(await colourType(34, "assets/minecraft/textures/entity/banner/base.png")).toBe(original);
+    // Before 1.13 the game applied a gamma curve to greyscale PNGs.
+    expect([0, 4]).not.toContain(await colourType(3, "assets/c/textures/item/a.png"));
+  });
+
+  it("notices when an optimized pack differs", async () => {
+    const input = zipOf(files(34));
+    const { zip, report } = await optimizeJavaPack(input);
+    const vfs = readZip(zip);
+    vfs.write("assets/c/textures/item/a.png", colourful(1));
+    vfs.delete("assets/c/shaders/core/x.fsh");
+    const tampered = zipSync(Object.fromEntries(vfs.list().map((p) => [p, vfs.read(p)!])));
+    expect(verifyJavaPack(input, tampered, report.removed).map((i) => i.path).sort()).toEqual([
+      "assets/c/shaders/core/x.fsh",
+      "assets/c/textures/item/a.png",
+    ]);
+  });
+
+  it("rejects a zip that is not a resource pack", async () => {
+    await expect(optimizeJavaPack(zipOf({ "readme.txt": "hi" }))).rejects.toThrow(/no assets folder/);
+  });
+});

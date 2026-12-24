@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { wrap, proxy, transfer, type Remote } from "comlink";
+import { useCallback, useRef, useState } from "react";
+import { proxy, transfer } from "comlink";
 import type { ConvertResult } from "@geyser-converter/core";
-import type { WorkerApi } from "./worker/convert.worker.js";
+import { useConverterWorker } from "./useConverterWorker.js";
 import { DropZone } from "./components/DropZone.js";
 import { ProgressView } from "./components/ProgressView.js";
 import { ResultView } from "./components/ResultView.js";
 import { HowItWorks } from "./components/Onboarding.js";
+import { JavaOptimizer } from "./components/JavaOptimizer.js";
 
 type Phase =
   | { kind: "idle" }
@@ -20,11 +21,13 @@ const MAX_CONFIG_FILE_SIZE = 256 * 1024 * 1024;
 const MAX_CONFIG_TOTAL_SIZE = 512 * 1024 * 1024;
 
 export function App() {
+  const [mode, setMode] = useState<"convert" | "optimize">("convert");
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [attachableMaterial, setAttachableMaterial] = useState("entity_alphatest_one_sided");
   const [modernBaseItem, setModernBaseItem] = useState("minecraft:paper");
   const [maxAnimationFrames, setMaxAnimationFrames] = useState(0);
   const [optimizePack, setOptimizePack] = useState(true);
+  const [compactLayout, setCompactLayout] = useState(true);
   const [maxCompression, setMaxCompression] = useState(false);
   const [animate2dHeldItems, setAnimate2dHeldItems] = useState(false);
   const [oxipngLevel, setOxipngLevel] = useState(4);
@@ -34,10 +37,7 @@ export function App() {
   // The pack is staged on drop, not converted — the user adds config zips and
   // tweaks options first, then presses Convert.
   const [packFiles, setPackFiles] = useState<File[]>([]);
-  // Both refs point at the same worker: the raw handle so it can be terminated,
-  // the comlink proxy for calls.
-  const workerRef = useRef<Worker | null>(null);
-  const apiRef = useRef<Remote<WorkerApi> | null>(null);
+  const { run, cancel } = useConverterWorker();
   /**
    * Incremented on every cancel. Reading the staged files happens before the
    * worker exists, so Cancel during that window terminated nothing and the
@@ -46,51 +46,6 @@ export function App() {
    * drops its own updates once it no longer matches.
    */
   const runId = useRef(0);
-
-  /**
-   * Rejects if the worker dies. A worker that never starts — its chunk missing,
-   * a parse error, module workers blocked — leaves every comlink call pending
-   * forever, so the screen sat on the first stage with nothing to explain it.
-   * Racing the call against this turns that into an error the user can act on.
-   */
-  const workerFailedRef = useRef<Promise<never> | null>(null);
-  /** Rejects the pending convert when the user presses Cancel. */
-  const cancelRejectRef = useRef<((err: Error) => void) | null>(null);
-
-  const getWorker = useCallback((): { api: Remote<WorkerApi>; failed: Promise<never> } => {
-    if (apiRef.current === null || workerFailedRef.current === null) {
-      const worker = new Worker(new URL("./worker/convert.worker.ts", import.meta.url), {
-        type: "module",
-      });
-      workerRef.current = worker;
-      apiRef.current = wrap<WorkerApi>(worker);
-      const failed = new Promise<never>((_resolve, reject) => {
-        worker.onerror = (event: ErrorEvent): void => {
-          reject(
-            new Error(
-              `The background converter failed to start${event.message !== "" ? `: ${event.message}` : ""}. ` +
-                `Reload the page and try again — if it keeps happening, your browser may be blocking module workers.`,
-            ),
-          );
-        };
-        worker.onmessageerror = (): void => {
-          reject(new Error("The background converter sent a message this page could not read. Reload and try again."));
-        };
-      });
-      // Only a running conversion awaits this; keep the browser from logging an
-      // unhandled rejection while nothing is.
-      failed.catch(() => {});
-      workerFailedRef.current = failed;
-    }
-    return { api: apiRef.current, failed: workerFailedRef.current };
-  }, []);
-
-  const terminateWorker = useCallback(() => {
-    workerRef.current?.terminate();
-    workerRef.current = null;
-    apiRef.current = null;
-    workerFailedRef.current = null;
-  }, []);
 
   const startConvert = useCallback(
     async (files: File[]) => {
@@ -117,17 +72,12 @@ export function App() {
           files.map(async (f) => new Uint8Array(await f.arrayBuffer())),
         );
         if (stale()) return;
-        const { api, failed } = getWorker();
-        const cancelled = new Promise<never>((_resolve, reject) => {
-          cancelRejectRef.current = reject;
-        });
-        cancelled.catch(() => {});
-        const result = await Promise.race([failed, cancelled, api.convert(
+        const result = await run((api) => api.convert(
           transfer(packs, packs.map((p) => p.buffer)),
           {
             packName,
             packNames: files.map((f) => f.name),
-            attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, maxCompression, animate2dHeldItems,
+            attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems,
           },
           proxy((stage: string, done: number, total: number) => {
             if (stale()) return;
@@ -138,34 +88,22 @@ export function App() {
           // resident copies (up to 8 GiB transiently) (R3 apps #5).
           configZips.map((c) => c.bytes),
           oxipngLevel,
-        )]);
+        ));
         if (stale()) return;
-        cancelRejectRef.current = null;
         setPhase({ kind: "done", result, fileName: label, packName });
       } catch (err) {
         if (stale()) return;
-        // A dead worker must not be reused on "Try again": the failed promise
-        // and the terminated/crashed handle would reject every later attempt
-        // until a full page reload. Drop it so the next run spawns a fresh one.
-        terminateWorker();
         setPhase({ kind: "error", message: err instanceof Error ? err.message : String(err) });
       }
     },
-    [getWorker, terminateWorker, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, maxCompression, animate2dHeldItems, oxipngLevel, configZips],
+    [run, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems, oxipngLevel, configZips],
   );
-
-  // Terminate the worker on unmount to avoid leaking a thread.
-  useEffect(() => {
-    return () => { terminateWorker(); };
-  }, [terminateWorker]);
 
   const cancelConversion = useCallback(() => {
     runId.current++;
-    cancelRejectRef.current?.(new Error("conversion cancelled"));
-    cancelRejectRef.current = null;
-    terminateWorker();
+    cancel();
     setPhase({ kind: "idle" });
-  }, [terminateWorker]);
+  }, [cancel]);
 
   return (
     <div style={{ maxWidth: 900, margin: "0 auto", padding: "40px 20px" }}>
@@ -174,11 +112,26 @@ export function App() {
           Geyser<span style={{ color: "var(--accent)" }}>Converter</span>
         </h1>
         <p style={{ color: "var(--muted)", marginTop: 8 }}>
-          Java Edition resource pack → Bedrock pack + Geyser mappings. Everything runs in your
-          browser — files never leave your PC.
+          {mode === "convert"
+            ? "Java Edition resource pack → Bedrock pack + Geyser mappings."
+            : "Java Edition resource pack → the same pack, smaller."}{" "}
+          Everything runs in your browser — files never leave your PC.
         </p>
+        <div style={{ display: "inline-flex", gap: 8, marginTop: 4 }}>
+          <ModeButton active={mode === "convert"} onClick={() => setMode("convert")}>
+            Convert to Bedrock
+          </ModeButton>
+          <ModeButton active={mode === "optimize"} onClick={() => setMode("optimize")}>
+            Optimize a Java pack
+          </ModeButton>
+        </div>
       </header>
 
+      {/* Both stay mounted, so switching tabs never drops a run or a result. */}
+      <div hidden={mode !== "optimize"}>
+        <JavaOptimizer />
+      </div>
+      <div hidden={mode !== "convert"}>
       {phase.kind === "idle" && (
         <>
           <HowItWorks />
@@ -292,8 +245,21 @@ export function App() {
               />
               <span>
                 <b style={{ color: "var(--text)" }}>Lossless pack optimization</b> — minify JSON, merge
-                duplicate + drop unused textures, optimize every PNG with oxipng, compress the zip with
-                libdeflate (never changes what players see)
+                duplicate + drop unused textures, optimize every PNG with oxipng, recompress sounds without
+                touching the audio, compress the zip with libdeflate (never changes what players see)
+              </span>
+            </label>
+            <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={compactLayout}
+                disabled={!optimizePack}
+                onChange={(e) => setCompactLayout(e.target.checked)}
+              />
+              <span>
+                <b style={{ color: "var(--text)" }}>Compact file layout</b> — short file names inside the pack and
+                small JSON files merged; saves the most on packs with many items. Turn it off if you want to edit the
+                Bedrock pack by hand afterwards.
               </span>
             </label>
             <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -305,7 +271,7 @@ export function App() {
               />
               <span>
                 <b style={{ color: "var(--text)" }}>Maximum compression</b> — raises oxipng from the
-                default level 2 to the level below and uses libdeflate level 12 for the zip; a few % smaller
+                default level 2 to the level below, tries more palette orders and color formats, and uses libdeflate level 12 for the zip; a few % smaller
                 packs at the cost of noticeably more time on big packs.
               </span>
             </label>
@@ -460,6 +426,7 @@ export function App() {
           </button>
         </div>
       )}
+      </div>
 
       <footer
         style={{
@@ -497,6 +464,27 @@ export function App() {
         </div>
       </footer>
     </div>
+  );
+}
+
+function ModeButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      onClick={onClick}
+      aria-pressed={active}
+      style={{
+        background: active ? "var(--accent-dim)" : "transparent",
+        color: active ? "var(--accent)" : "var(--muted)",
+        border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+        borderRadius: 20,
+        padding: "6px 18px",
+        fontSize: 14,
+        fontWeight: 600,
+        cursor: "pointer",
+      }}
+    >
+      {children}
+    </button>
   );
 }
 

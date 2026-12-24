@@ -77,6 +77,13 @@ export interface ConvertOptions {
    */
   optimizePack: boolean;
   /**
+   * Compact pack layout (default false; the web app and API turn it on): short
+   * generated file names, and geometry / animation / render controller files
+   * merged. Same content for the client, much less zip overhead. Off keeps one
+   * readable file per item, for debugging. Needs optimizePack.
+   */
+  compactLayout: boolean;
+  /**
    * Opt-in zopfli recompression of large PNGs (default false). Squeezes ~12%
    * more off big textures but is very slow (single-threaded wasm, ~0.7s per
    * file) — minutes on a large pack. The default lossless wins run regardless.
@@ -160,6 +167,7 @@ export const DEFAULT_OPTIONS: Omit<ConvertOptions, "packName"> = {
   furnitureTransforms: {},
   maxAnimationFrames: 0,
   optimizePack: true,
+  compactLayout: false,
   maxCompression: false,
 };
 

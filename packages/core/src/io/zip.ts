@@ -62,8 +62,10 @@ function isTextEntry(path: string): boolean {
 }
 
 /** Entries that should be stored without a compressor pass (R3 perf). */
-function shouldStore(path: string): boolean {
+function shouldStore(path: string, maxCompression: boolean): boolean {
   const lower = path.toLowerCase();
+  // A short sound is a good part setup header, which still deflates a little.
+  if (maxCompression && lower.endsWith(".ogg")) return false;
   return STORE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
@@ -98,7 +100,7 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
     if (name.length > 0xffff) throw new Error(`zip entry name too long (${name.length} bytes): ${path.slice(0, 80)}…`);
     let body: Uint8Array = data;
     let method = 0;
-    if (data.length >= MIN_DEFLATE_BYTES && !shouldStore(path)) {
+    if (data.length >= MIN_DEFLATE_BYTES && !shouldStore(path, options.maxCompression === true)) {
       const custom = options.deflateRaw;
       const deflated = custom !== undefined
         ? custom(data, options.maxCompression ? 12 : 6)

@@ -1,0 +1,254 @@
+import { decodePng, pngChunk, readPngHeader, assemblePng, type RgbaImage } from "./png.js";
+
+/**
+ * Exhaustive-ish PNG re-encoder for the recompression pass.
+ *
+ * oxipng searches filters well but settles on one palette order and one colour
+ * type. On pack textures (16–64 px pixel art, a few dozen colours) the choice
+ * of palette order and representation matters more than the filter, so this
+ * tries them all: grey, grey+alpha, RGB, RGBA, and an indexed encode per
+ * palette order and bit depth, each under several filters. Colour-key
+ * transparency is left out on purpose: older Java versions ignore it.
+ * Candidates are ranked with a quicker deflate and only the best few are
+ * deflated at full effort.
+ *
+ * Every 8-bit RGBA sample is preserved, including the colour of fully
+ * transparent pixels (shaders and bilinear filtering can both see it).
+ */
+
+/** zlib-format compressor, e.g. libdeflate-wasm's `zlib`; levels 1–12. */
+export type ZlibCompressor = (data: Uint8Array, level: number) => Uint8Array;
+
+/** Above this many pixels only the candidates that usually win are tried. */
+const FULL_SEARCH_PIXELS = 256 * 256;
+/** Beyond this the gain over oxipng is about 0.1% for seconds per file. */
+const MAX_PIXELS = 512 * 512;
+/** Lowest level with libdeflate's near-optimal parser; ranking with a faster one picks worse finalists. */
+const RANK_LEVEL = 10;
+const FINAL_LEVEL = 12;
+const FINALISTS = 6;
+
+interface Layout {
+  colorType: number;
+  depth: number;
+  /** Filter distance in bytes. */
+  bpp: number;
+  rowBytes: number;
+  rows: Uint8Array;
+  /** PLTE / tRNS chunks. */
+  chunks: Uint8Array[];
+}
+
+type Filter = 0 | 1 | 2 | 3 | 4 | "sum" | "entropy";
+const ALL_FILTERS: readonly Filter[] = [0, 1, 2, 4, "sum", "entropy"];
+const COMMON_FILTERS: readonly Filter[] = [0, "sum"];
+
+/** Smaller PNG with the same pixels, or undefined when there is none. */
+export function crushPng(bytes: Uint8Array, zlib: ZlibCompressor): Uint8Array | undefined {
+  const header = readPngHeader(bytes);
+  // 16-bit samples do not survive the 8-bit decode.
+  if (header === undefined || header.bitDepth > 8 || header.width * header.height > MAX_PIXELS) return undefined;
+  const best = crushImage(decodePng(bytes), zlib);
+  return best.length < bytes.length ? best : undefined;
+}
+
+export function crushImage(image: RgbaImage, zlib: ZlibCompressor): Uint8Array {
+  const { width, height } = image;
+  const full = width * height <= FULL_SEARCH_PIXELS;
+  let finalists: { layout: Layout; filter: Filter; size: number }[] = [];
+  for (const layout of layouts(image, full)) {
+    const overhead = layout.chunks.reduce((n, c) => n + c.length, 0);
+    for (const filter of full ? ALL_FILTERS : COMMON_FILTERS) {
+      const size = overhead + zlib(applyFilter(layout, height, filter), RANK_LEVEL).length;
+      finalists.push({ layout, filter, size });
+    }
+    // Filtered rows are rebuilt for the finalists; only layouts stay in memory.
+    finalists = finalists.sort((a, b) => a.size - b.size).slice(0, FINALISTS);
+  }
+  let best: Uint8Array | undefined;
+  for (const { layout, filter } of finalists) {
+    const ihdr = new Uint8Array(13);
+    const view = new DataView(ihdr.buffer);
+    view.setUint32(0, width);
+    view.setUint32(4, height);
+    ihdr[8] = layout.depth;
+    ihdr[9] = layout.colorType;
+    const png = assemblePng([
+      pngChunk("IHDR", ihdr),
+      ...layout.chunks,
+      pngChunk("IDAT", zlib(applyFilter(layout, height, filter), FINAL_LEVEL)),
+      pngChunk("IEND", new Uint8Array(0)),
+    ]);
+    if (best === undefined || png.length < best.length) best = png;
+  }
+  return best!;
+}
+
+const red = (c: number): number => c >>> 24;
+const green = (c: number): number => (c >>> 16) & 0xff;
+const blue = (c: number): number => (c >>> 8) & 0xff;
+const alpha = (c: number): number => c & 0xff;
+
+function* layouts(image: RgbaImage, full: boolean): Generator<Layout> {
+  const { width, height, data } = image;
+  const pixels = new Uint32Array(width * height);
+  const counts = new Map<number, number>();
+  let opaque = true;
+  let grey = true;
+  for (let i = 0, p = 0; i < pixels.length; i++, p += 4) {
+    const c = ((data[p]! << 24) | (data[p + 1]! << 16) | (data[p + 2]! << 8) | data[p + 3]!) >>> 0;
+    pixels[i] = c;
+    if (alpha(c) !== 255) opaque = false;
+    if (red(c) !== green(c) || green(c) !== blue(c)) grey = false;
+    // Past 256 colours there is no palette and the counts no longer matter.
+    if (counts.size <= 256) counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+
+  const samples = (colorType: number, channels: ((c: number) => number)[]): Layout => {
+    const n = channels.length;
+    const rows = new Uint8Array(pixels.length * n);
+    for (let i = 0; i < pixels.length; i++) for (let j = 0; j < n; j++) rows[i * n + j] = channels[j]!(pixels[i]!);
+    return { colorType, depth: 8, bpp: n, rowBytes: width * n, rows, chunks: [] };
+  };
+  const packed = (colorType: number, depth: number, value: (c: number) => number, chunks: Uint8Array[]): Layout => {
+    const rowBytes = Math.ceil((width * depth) / 8);
+    const rows = new Uint8Array(rowBytes * height);
+    for (let y = 0, i = 0; y < height; y++) {
+      for (let x = 0; x < width; x++, i++) {
+        const bit = x * depth;
+        rows[y * rowBytes + (bit >> 3)]! |= value(pixels[i]!) << (8 - depth - (bit & 7));
+      }
+    }
+    return { colorType, depth, bpp: 1, rowBytes, rows, chunks };
+  };
+
+  const colours = [...counts.keys()];
+  if (grey && opaque) {
+    for (const [depth, step] of [[8, 1], [4, 17], [2, 85], [1, 255]] as const) {
+      if (!colours.every((c) => red(c) % step === 0)) break;
+      yield packed(0, depth, (c) => red(c) / step, []);
+    }
+  } else if (grey) {
+    yield samples(4, [red, alpha]);
+  } else if (opaque) {
+    yield samples(2, [red, green, blue]);
+  }
+  if (!opaque && !grey) yield samples(6, [red, green, blue, alpha]);
+
+  if (colours.length > 256) return;
+  const minDepth = colours.length <= 2 ? 1 : colours.length <= 4 ? 2 : colours.length <= 16 ? 4 : 8;
+  const luma = (c: number): number => red(c) * 299 + green(c) * 587 + blue(c) * 114;
+  const orders = [
+    [...colours].sort((a, b) => a - b),
+    [...colours].sort((a, b) => luma(a) - luma(b) || a - b),
+  ];
+  if (full) {
+    orders.push(
+      colours, // first appearance
+      [...colours].sort((a, b) => counts.get(b)! - counts.get(a)! || a - b),
+      neighbourOrder(pixels, width, colours),
+    );
+  }
+  for (const order of orders) {
+    // Translucent entries first, so tRNS can stop at the last of them.
+    const palette = [...order.filter((c) => alpha(c) !== 255), ...order.filter((c) => alpha(c) === 255)];
+    const translucent = palette.filter((c) => alpha(c) !== 255);
+    const chunks = [pngChunk("PLTE", new Uint8Array(palette.flatMap((c) => [red(c), green(c), blue(c)])))];
+    if (translucent.length > 0) chunks.push(pngChunk("tRNS", new Uint8Array(translucent.map(alpha))));
+    const index = new Map(palette.map((c, i) => [c, i]));
+    yield packed(3, minDepth, (c) => index.get(c)!, chunks);
+    // Whole-byte indices are larger raw but give deflate cleaner repeats.
+    if (minDepth < 8) yield packed(3, 8, (c) => index.get(c)!, chunks);
+  }
+}
+
+/** Greedy chain that puts colours often next to each other in the image at close indices. */
+function neighbourOrder(pixels: Uint32Array, width: number, colours: number[]): number[] {
+  const n = colours.length;
+  if (n < 3) return colours;
+  const id = new Map(colours.map((c, i) => [c, i]));
+  const weight = new Uint32Array(n * n);
+  const link = (a: number, b: number): void => {
+    if (a === b) return;
+    weight[a * n + b]!++;
+    weight[b * n + a]!++;
+  };
+  for (let i = 0; i < pixels.length; i++) {
+    const c = id.get(pixels[i]!)!;
+    if (i % width > 0) link(c, id.get(pixels[i - 1]!)!);
+    if (i >= width) link(c, id.get(pixels[i - width]!)!);
+  }
+  let start = 0;
+  for (let i = 1; i < weight.length; i++) if (weight[i]! > weight[start]!) start = i;
+  if (weight[start] === 0) return colours;
+  const chain = [Math.floor(start / n), start % n];
+  const left = new Set(colours.keys());
+  for (const i of chain) left.delete(i);
+  while (left.size > 0) {
+    let best = -1;
+    let score = -1;
+    let atEnd = true;
+    for (const c of left) {
+      const head = weight[c * n + chain[0]!]!;
+      const tail = weight[c * n + chain[chain.length - 1]!]!;
+      if (Math.max(head, tail) > score) {
+        score = Math.max(head, tail);
+        best = c;
+        atEnd = tail >= head;
+      }
+    }
+    left.delete(best);
+    if (atEnd) chain.push(best);
+    else chain.unshift(best);
+  }
+  return chain.map((i) => colours[i]!);
+}
+
+/** Scanlines with their filter bytes; "sum" and "entropy" pick a filter per row. */
+function applyFilter(layout: Layout, height: number, filter: Filter): Uint8Array {
+  const { rows, rowBytes, bpp } = layout;
+  const out = new Uint8Array((rowBytes + 1) * height);
+  const choices = typeof filter === "number" ? [filter] : [0, 1, 2, 3, 4];
+  const row = new Uint8Array(rowBytes);
+  const histogram = new Uint32Array(256);
+  for (let y = 0; y < height; y++) {
+    const at = y * rowBytes;
+    let bestScore = Infinity;
+    for (const type of choices) {
+      for (let x = 0; x < rowBytes; x++) {
+        const left = x >= bpp ? rows[at + x - bpp]! : 0;
+        const up = y > 0 ? rows[at + x - rowBytes]! : 0;
+        const upLeft = x >= bpp && y > 0 ? rows[at + x - rowBytes - bpp]! : 0;
+        const predicted =
+          type === 0 ? 0
+          : type === 1 ? left
+          : type === 2 ? up
+          : type === 3 ? (left + up) >> 1
+          : paeth(left, up, upLeft);
+        row[x] = rows[at + x]! - predicted;
+      }
+      let score = 0;
+      if (filter === "sum") {
+        for (const v of row) score += v < 128 ? v : 256 - v;
+      } else if (filter === "entropy") {
+        histogram.fill(0);
+        for (const v of row) histogram[v]!++;
+        for (const n of histogram) if (n > 0) score -= n * Math.log2(n);
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        out[y * (rowBytes + 1)] = type;
+        out.set(row, y * (rowBytes + 1) + 1);
+      }
+    }
+  }
+  return out;
+}
+
+function paeth(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}

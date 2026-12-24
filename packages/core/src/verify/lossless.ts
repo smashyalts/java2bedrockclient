@@ -1,7 +1,8 @@
 import UPNG from "upng-js";
 import { sha256 } from "@noble/hashes/sha2";
 import { readZipDetailed } from "../io/zip.js";
-import type { VirtualFs } from "../io/vfs.js";
+import { VirtualFs } from "../io/vfs.js";
+import { vorbisIdentity } from "../audio/vorbis.js";
 import { parseLenientJson } from "../java/json.js";
 import { precheckPngBytes, repairPngStream } from "../image/png.js";
 
@@ -21,12 +22,20 @@ import { precheckPngBytes, repairPngStream } from "../image/png.js";
  *    texture reference is replaced by the pixels it points at (so a duplicate
  *    merge that rewrites a path to an identical texture is equal, and a rewrite
  *    to a different or missing texture is not);
+ *  - every sound holds the same Vorbis values in the same order (only the
+ *    codewords standing for them, and the paging, may differ);
  *  - every other file is byte-identical;
  *  - a file may only disappear if nothing could load it: a texture no JSON
  *    references and that is outside the roots Bedrock loads by path, or a
  *    sound sound_definitions.json does not name, or a texture merged into an
  *    identical one that every reference now points at;
  *  - no file may appear that the reference lacks.
+ *
+ * A compact-layout build also moves and merges files, so both packs are first
+ * brought into one layout ({@link resolveLayout}): every attachable is looked
+ * up by its identifier and has the geometry, animations and render controllers
+ * it names written out in place of their ids. If those agree, the client
+ * builds the same item whatever the files were called.
  *
  * The PNG decoder here is deliberately not the converter's (that one is
  * fast-png plus our own expansion in image/png.ts): UPNG inflates and
@@ -39,6 +48,7 @@ export type LosslessIssueKind =
   | "pixels"
   | "json"
   | "bytes"
+  | "audio"
   | "missing"
   | "extra"
   | "undecodable";
@@ -90,12 +100,83 @@ const CONVENTION_TEXTURE_ROOTS = [
 /** Files outside textures/ that the client also loads by path. */
 const CONVENTION_FILES = ["pack_icon.png"];
 
+/**
+ * Check on the Java pack optimizer: every file still there under its own name,
+ * PNGs with the same pixels, JSON with the same tokens, sounds with the same
+ * audio, anything else byte for byte. `removed` lists the only files that may
+ * be gone.
+ */
+export function verifyJavaPack(original: Uint8Array, optimized: Uint8Array, removed: string[]): LosslessIssue[] {
+  const ref = readZipDetailed(original).vfs;
+  const opt = readZipDetailed(optimized).vfs;
+  const refPixels = new PixelIndex(ref);
+  const optPixels = new PixelIndex(opt);
+  const issues: LosslessIssue[] = [];
+  for (const path of opt.list()) if (!ref.has(path)) issues.push({ kind: "extra", path, detail: "not in the original" });
+  for (const path of ref.list()) {
+    const a = ref.read(path)!;
+    const b = opt.read(path);
+    if (b === undefined) {
+      if (!removed.includes(path)) issues.push({ kind: "missing", path, detail: "removed" });
+    } else if (!bytesEqual(a, b)) {
+      const lower = path.toLowerCase();
+      const same =
+        lower.endsWith(".png") ? refPixels.key(path) !== undefined && refPixels.key(path) === optPixels.key(path)
+        : lower.endsWith(".ogg") ? vorbisIdentity(a) !== undefined && vorbisIdentity(a) === vorbisIdentity(b)
+        : JSON_LIKE.test(lower) ? sameJsonTokens(ref.readText(path)!, opt.readText(path)!)
+        : false;
+      const kind = lower.endsWith(".png") ? "pixels" : lower.endsWith(".ogg") ? "audio" : JSON_LIKE.test(lower) ? "json" : "bytes";
+      if (!same) issues.push({ kind, path, detail: `${a.length} B → ${b.length} B` });
+    }
+  }
+  return issues;
+}
+
+/** Same JSON tokens in the same order, whatever is between them. */
+function sameJsonTokens(a: string, b: string): boolean {
+  const token = /\/\/[^\n]*|\/\*[^]*?\*\/|"(?:[^"\\]|\\[^])*"|[^\s",:[\]{}/]+|[,:[\]{}]/g;
+  const tokens = (text: string): string[] =>
+    (text.replace(/^\uFEFF/, "").match(token) ?? []).filter((t) => !t.startsWith("//") && !t.startsWith("/*"));
+  const x = tokens(a);
+  const y = tokens(b);
+  return x.length === y.length && x.every((t, i) => t === y[i]);
+}
+
+/** Folders vanilla has under textures/items and textures/blocks; no other one is loaded by path. */
+const CONVENTION_SUBFOLDERS =
+  /^textures\/(?:items\/(?:candles|harness|nautilus_armor|spawn_eggs|spear)|blocks\/(?:candles|deepslate|huge_fungus))\//;
+
+function loadedByConvention(path: string): boolean {
+  if (/^textures\/(?:items|blocks)\/[^/]+\//.test(path)) return CONVENTION_SUBFOLDERS.test(path);
+  return CONVENTION_TEXTURE_ROOTS.some((root) => path.startsWith(root));
+}
+
+function isMovableTexture(path: string): boolean {
+  return /^textures\/.*\.png$/i.test(path) && !loadedByConvention(path);
+}
+
+const JSON_LIKE = /\.(json|mcmeta|jem|jpm)$/;
+
 const TEXTURE_REF = /^textures\/[^"]+$/;
 
-export function verifyLosslessPacks(reference: Uint8Array, optimized: Uint8Array): LosslessReport {
+export interface VerifyOptions {
+  /** The optimized pack was built with compactLayout. */
+  compactLayout?: boolean;
+  /**
+   * Text shipped next to the pack that names definitions inside it (the Geyser
+   * mappings). Ids found here must still exist, unchanged.
+   */
+  externalText?: string;
+}
+
+export function verifyLosslessPacks(
+  reference: Uint8Array,
+  optimized: Uint8Array,
+  options: VerifyOptions = {},
+): LosslessReport {
   const refZip = readZipDetailed(reference);
   const optZip = readZipDetailed(optimized);
-  const report = verifyLossless(refZip.vfs, optZip.vfs);
+  const report = verifyLossless(refZip.vfs, optZip.vfs, options);
   // An entry the reader could not extract is a file missing from the
   // comparison. Silently dropping it would let an optimizer deletion hide
   // behind a corrupt entry (R3 area-1 F9).
@@ -116,8 +197,12 @@ export function verifyLosslessPacks(reference: Uint8Array, optimized: Uint8Array
   return report;
 }
 
-export function verifyLossless(ref: VirtualFs, opt: VirtualFs): LosslessReport {
+export function verifyLossless(ref: VirtualFs, opt: VirtualFs, options: VerifyOptions = {}): LosslessReport {
   const issues: LosslessIssue[] = [];
+  if (options.compactLayout === true) {
+    ref = resolveLayout(ref, options.externalText ?? "");
+    opt = resolveLayout(opt, options.externalText ?? "");
+  }
   const stats: LosslessReport["stats"] = {
     referenceFiles: ref.size,
     optimizedFiles: opt.size,
@@ -184,12 +269,29 @@ export function verifyLossless(ref: VirtualFs, opt: VirtualFs): LosslessReport {
     }
 
     stats.bytesCompared++;
+    if (path.toLowerCase().endsWith(".ogg") && !bytesEqual(refBytes, optBytes)) {
+      const identity = vorbisIdentity(refBytes);
+      if (identity === undefined || identity !== vorbisIdentity(optBytes)) {
+        issues.push({ kind: "audio", path, detail: "decodes to different audio" });
+      }
+      continue;
+    }
     if (!bytesEqual(refBytes, optBytes)) {
       issues.push({ kind: "bytes", path, detail: `${refBytes.length} B → ${optBytes.length} B` });
     }
   }
 
+  const refPixelSet = new Set<string | undefined>();
+  if (options.compactLayout === true) {
+    for (const path of ref.list({ suffix: ".png" })) refPixelSet.add(refPixels.key(path));
+  }
   for (const path of opt.list()) {
+    // A renamed texture: fine if the reference has the image. That each
+    // reference to it was redirected correctly is checked by the JSON compare.
+    if (options.compactLayout === true && isMovableTexture(path)) {
+      const key = optPixels.key(path);
+      if (key !== undefined && refPixelSet.has(key)) continue;
+    }
     if (!ref.has(path)) issues.push({ kind: "extra", path, detail: "not in the reference build" });
   }
 
@@ -206,7 +308,7 @@ function removalAllowed(
 ): "dead-texture" | "dead-sound" | "merged" | string {
   if (CONVENTION_FILES.includes(path)) return "loaded by path convention";
   if (path.startsWith("textures/") && path.toLowerCase().endsWith(".png")) {
-    if (CONVENTION_TEXTURE_ROOTS.some((root) => path.startsWith(root))) {
+    if (loadedByConvention(path)) {
       return "under a texture root Bedrock loads by path";
     }
     if (!textureRefs.complete) return "texture reference scan was truncated (deep JSON); cannot prove texture is dead";
@@ -223,6 +325,74 @@ function removalAllowed(
     return "referenced sound removed";
   }
   return "removed";
+}
+
+/**
+ * The pack with its file layout taken out of the picture. Attachables move to a
+ * path made from their identifier, with every geometry / animation / render
+ * controller id replaced by the definition itself and the file-local animation
+ * names numbered. The definition files are replaced by one listing: the set of
+ * distinct definitions, and by name those that `externalText` mentions.
+ */
+function resolveLayout(vfs: VirtualFs, externalText: string): VirtualFs {
+  const out = new VirtualFs();
+  const definitions = new Map<string, unknown>();
+  const attachables: Record<string, unknown>[] = [];
+  const problems: string[] = [];
+  const define = (id: string, value: unknown): void => {
+    if (definitions.has(id)) problems.push(`defined twice: ${id}`);
+    definitions.set(id, value);
+  };
+  for (const path of vfs.list()) {
+    const folder = path.split("/")[0]!;
+    const value = path.endsWith(".json") ? (parseLenientJson(vfs.readText(path)!) as Record<string, unknown> | undefined) : undefined;
+    if (value !== undefined && folder === "models") {
+      for (const g of value["minecraft:geometry"] as { description: Record<string, unknown> }[]) {
+        const { identifier, ...description } = g.description;
+        define(String(identifier), [folder, value["format_version"], { ...g, description }]);
+      }
+    } else if (value !== undefined && (folder === "animations" || folder === "render_controllers")) {
+      for (const [id, def] of Object.entries(value[folder] as Record<string, unknown>)) {
+        define(id, [folder, value["format_version"], def]);
+      }
+    } else if (value !== undefined && folder === "attachables") {
+      attachables.push(value);
+    } else {
+      out.write(path, vfs.read(path)!);
+    }
+  }
+  const inline = (v: unknown): unknown => {
+    if (typeof v === "string") return definitions.get(v) ?? v;
+    if (Array.isArray(v)) return v.map(inline);
+    if (v !== null && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, inline(x)]));
+    }
+    return v;
+  };
+  const perId = new Map<string, number>();
+  for (const attachable of attachables) {
+    const description = (attachable["minecraft:attachable"] as { description: Record<string, unknown> }).description;
+    const animations = description["animations"] as Record<string, unknown> | undefined;
+    const scripts = description["scripts"] as { animate?: (string | Record<string, unknown>)[] } | undefined;
+    if (animations !== undefined && scripts?.animate !== undefined) {
+      // Numbered in the order the attachable plays them, each with its animation.
+      scripts.animate = scripts.animate.map((entry) =>
+        typeof entry === "string"
+          ? { name: animations[entry] ?? `<undefined:${entry}>` }
+          : Object.fromEntries(Object.entries(entry).map(([k, when]) => ["play", { name: animations[k] ?? `<undefined:${k}>`, when }])),
+      );
+      description["animations"] = Object.values(animations);
+    }
+    const id = String(description["identifier"]).replace(/[^A-Za-z0-9_]+/g, "/");
+    const nth = perId.get(id) ?? 0;
+    perId.set(id, nth + 1);
+    out.writeJson(`attachables/${id}.${nth}.json`, inline(attachable));
+  }
+  const distinct = [...new Set([...definitions.values()].map((d) => JSON.stringify(d)))].sort();
+  const mentioned = new Set(externalText.match(/(?:geometry|animation|controller\.render)\.[A-Za-z0-9_.]+/g) ?? []);
+  const named = [...definitions].filter(([id]) => mentioned.has(id));
+  out.writeJson("definitions.json", { distinct, named: Object.fromEntries(named), problems });
+  return out;
 }
 
 /** Every string in any JSON that looks like a texture path, extension stripped. */

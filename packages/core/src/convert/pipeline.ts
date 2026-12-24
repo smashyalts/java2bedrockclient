@@ -29,6 +29,7 @@ import { paintingsStage } from "./stages/paintingsStage.js";
 import { blocksStage } from "./stages/blocksStage.js";
 import { packagingStage } from "./stages/packagingStage.js";
 import { optimizeStage } from "./stages/optimizeStage.js";
+import { compactStage } from "./stages/compactStage.js";
 import { buildModelEngineInput } from "../modelengine/modelEngineInput.js";
 import { equippableRecord, nullProtoRecord, numberRecord, stringRecord } from "../util/own.js";
 import { buildDisplayEntityYaml, buildDisplayEntityConfig } from "../bedrock/displayEntity.js";
@@ -92,6 +93,7 @@ const STAGES: PipelineStage[] = [
   paintingsStage,
   packagingStage,
   optimizeStage,
+  compactStage,
 ];
 
 /**
@@ -188,6 +190,7 @@ export async function convertPack(
     configZipProvided: options?.configZipProvided ?? parsedConfig !== undefined,
     maxAnimationFrames: options?.maxAnimationFrames ?? DEFAULT_OPTIONS.maxAnimationFrames,
     optimizePack: options?.optimizePack ?? DEFAULT_OPTIONS.optimizePack,
+    compactLayout: options?.compactLayout ?? DEFAULT_OPTIONS.compactLayout,
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
     recompressor: options?.recompressor,
     pngEncoder: options?.pngEncoder,

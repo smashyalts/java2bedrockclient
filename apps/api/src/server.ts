@@ -9,6 +9,7 @@
  *     Query params (both modes):
  *         packName, attachableMaterial, modernBaseItem, maxAnimationFrames,
  *         optimizePack (default true; "false" disables lossless minify/merge)
+ *         compactLayout (default true; "false" keeps one readable file per item)
  *         maxCompression (default false; "true" runs the slow zopfli PNG pass)
  *         animate2dHeldItems (default false)
  *
@@ -112,7 +113,7 @@ class UploadTooLargeError extends Error {}
 
 const USAGE = `GeyserConverter API
 POST /convert with the Java pack zip (application/zip body, or multipart fields "pack" + optional "config").
-Query params: packName, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, maxCompression, animate2dHeldItems.
+Query params: packName, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems.
 Returns a zip: <packName>.mcpack + geyser_mappings.json + geyser_blocks.json + report.json (+ display-entity / modelengine files when applicable)
 `;
 
@@ -436,6 +437,8 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   }
   const optimize = url.searchParams.get("optimizePack");
   if (optimize !== null) options.optimizePack = optimize !== "false" && optimize !== "0";
+  const compact = url.searchParams.get("compactLayout");
+  options.compactLayout = compact !== "false" && compact !== "0";
   const maxComp = url.searchParams.get("maxCompression");
   if (maxComp !== null) options.maxCompression = maxComp === "true" || maxComp === "1";
   const animate2d = url.searchParams.get("animate2dHeldItems");

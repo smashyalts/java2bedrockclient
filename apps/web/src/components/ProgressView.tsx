@@ -3,12 +3,15 @@ export function ProgressView({
   done,
   total,
   fileName,
+  action = "Converting",
   onCancel,
 }: {
   stage: string;
   done: number;
   total: number;
   fileName: string;
+  /** What is being done to the file, e.g. "Optimizing". */
+  action?: string;
   onCancel?: () => void;
 }) {
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
@@ -21,7 +24,7 @@ export function ProgressView({
         padding: 32,
       }}
     >
-      <div style={{ fontWeight: 600, marginBottom: 4 }}>Converting {fileName}…</div>
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{action} {fileName}…</div>
       <div style={{ color: "var(--muted)", marginBottom: 16 }}>
         Stage: {stage} ({done}/{total})
       </div>

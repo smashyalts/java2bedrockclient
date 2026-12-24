@@ -1,11 +1,12 @@
 // One measured conversion, run in its own process so peak RSS is per build.
-// Usage: node <flags> build.mts <pack.zip> [--no-opt] [--max] [--out file.mcpack]
+// Usage: node <flags> build.mts <pack.zip> [--no-opt] [--max] [--oxipng] [--compact] [--libdeflate] [--out file.mcpack]
 // Prints one JSON line: wall time, peak RSS, output size/hash, per-type histogram.
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { convertPack } from "../src/index.js";
 import { createOxipngRecompressor } from "./oxipngRecompressor.ts";
+import { loadLibdeflate } from "./libdeflate.ts";
 import { zipEntrySizes } from "./zipStats.ts";
 
 const args = process.argv.slice(2);
@@ -25,6 +26,8 @@ const result = await convertPack(bytes, {
   optimizePack: !flag("--no-opt"),
   maxCompression: flag("--max") || flag("--oxipng"),
   ...(flag("--oxipng") ? { recompressor: await createOxipngRecompressor() } : {}),
+  compactLayout: flag("--compact"),
+  ...(flag("--libdeflate") ? { zipDeflater: await loadLibdeflate() } : {}),
   ...(buildTime !== undefined ? { buildTime: Number(buildTime) } : {}),
 });
 const ms = performance.now() - t0;

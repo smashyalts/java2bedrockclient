@@ -44,7 +44,7 @@ function DownloadButton({
   );
 }
 
-function download(name: string, data: Uint8Array | string, mime: string) {
+export function download(name: string, data: Uint8Array | string, mime: string) {
   const blob =
     typeof data === "string"
       ? new Blob([data], { type: mime })

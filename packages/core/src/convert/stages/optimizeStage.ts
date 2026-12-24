@@ -2,6 +2,8 @@ import type { ConversionContext, PipelineStage } from "../context.js";
 import { parseLenientJson } from "../../java/json.js";
 import { decodePng, encodePng, readPngHeader, type RgbaImage } from "../../image/png.js";
 import { fastHash } from "../../util/hash.js";
+import { optimizeOgg } from "../../audio/vorbis.js";
+import { isVanillaTexturePath } from "../../bedrock/vanillaTextureRoots.js";
 
 /**
  * Lossless pack optimizer (runs last, after every file is written):
@@ -14,7 +16,9 @@ import { fastHash } from "../../util/hash.js";
  *    whatever bloat the author's tool produced (unfiltered scanlines, text
  *    chunks). Re-encode them (filtered RGBA or indexed palette) and keep the
  *    smaller file — pixels stay bit-identical either way.
- * 3. Zopfli recompress: re-deflate every PNG's pixel stream with the zopfli
+ * 3. Sounds: Ogg Vorbis files get codebooks fitted to their own content; the
+ *    decoded audio is bit-identical (see audio/vorbis.ts).
+ * 4. Zopfli recompress: re-deflate every PNG's pixel stream with the zopfli
  *    wasm (exhaustive deflate; pixels bit-identical). Skipped in fast mode.
  *
  * JSON minification is not a step here: when optimizePack is on, the Bedrock
@@ -213,6 +217,17 @@ export const optimizeStage: PipelineStage = {
       });
     }
 
+    // --- 2b. Sounds: same audio, Huffman tables rebuilt for each file. ---
+    let resounded = 0;
+    const sounds = ctx.bedrock.list({ suffix: ".ogg" });
+    for (const [i, path] of sounds.entries()) {
+      ctx.progress("optimize", i, sounds.length);
+      const smaller = optimizeOgg(ctx.bedrock.read(path)!);
+      if (smaller === undefined) continue;
+      ctx.bedrock.write(path, smaller);
+      resounded++;
+    }
+
     // --- 3. Rewrite references (only when textures were merged). ---
     // JSON minification is already handled by the Bedrock VirtualFs's minify
     // mode when optimizePack is on — no need to re-parse/re-stringify here
@@ -290,7 +305,7 @@ export const optimizeStage: PipelineStage = {
             ? "max compression off (enable it for a further ~5–7% off the pack)"
             : `${zopflied} texture(s) recompressed`;
       ctx.report.converted("optimize", "lossless pack optimization", [
-        `${swept} unreferenced texture(s) removed, ${merged} duplicate texture(s) merged, ${reencoded} texture(s) re-encoded smaller, ${zopfliNote}, JSON minified — ${formatBytes(before - after)} saved (${before} → ${after} bytes uncompressed)`,
+        `${swept} unreferenced texture(s) removed, ${merged} duplicate texture(s) merged, ${reencoded} texture(s) re-encoded smaller, ${resounded} sound(s) recompressed without audio change, ${zopfliNote}, JSON minified — ${formatBytes(before - after)} saved (${before} → ${after} bytes uncompressed)`,
       ]);
     }
   },
@@ -304,31 +319,6 @@ function sameBytes(a: Uint8Array | undefined, b: Uint8Array): boolean {
   if (a === undefined || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
-}
-
-/**
- * Bedrock texture roots the client loads by path convention (vanilla overrides).
- * Files here are legitimately absent from every JSON, so they are never swept.
- */
-const VANILLA_TEXTURE_ROOTS = [
-  "textures/blocks/",
-  "textures/items/",
-  "textures/entity/",
-  "textures/environment/",
-  "textures/colormap/",
-  "textures/misc/",
-  "textures/models/",
-  "textures/map/",
-  "textures/painting/",
-  "textures/particle/",
-  "textures/gui/",
-  "textures/ui/",
-  "textures/trims/",
-  "textures/flame_atlas/",
-];
-
-function isVanillaTexturePath(path: string): boolean {
-  return VANILLA_TEXTURE_ROOTS.some((root) => path.startsWith(root));
 }
 
 /**

@@ -200,3 +200,50 @@ zlib checksum before UPNG decodes it.
    wall-clock unless `buildTime` / `SOURCE_DATE_EPOCH` is set.
 6. **Client testing** is still open: one in-game load of a max-compression
    pack by a tester would close the last untested cell.
+
+## Compact layout, sound recompression, wider PNG search (2026-12-24)
+
+Where the bytes went: a zip stores 76 bytes of headers plus the file name twice
+for every file, none of it compressed. On item-heavy packs that was 19–45% of
+the `.mcpack`. PNG encoding has little left: searching palette orders, colour
+types and filters far beyond oxipng level 4 saves 0.1–1.4% of PNG bytes.
+
+Max compression, before (oxipng level 4, fflate/pako) → after (oxipng level 4 +
+`crushPng`, compact layout, sound recompression, libdeflate 12):
+
+| Pack | Before | After | Δ | Verifier | Reproducible |
+|---|---:|---:|---:|---|---|
+| UltimateRPG | 904,849 | 406,740 | −55.0% | pass | yes |
+| pack_3 | 1,167,412 | 742,641 | −36.4% | pass | yes |
+| resourcepack-66b2dcc | 1,076,459 | 817,365 | −24.1% | pass | yes |
+| Stellarity | 4,372,987 | 3,848,096 | −12.0% | pass | yes |
+| CropAndKettle | 7,423,459 | 7,069,847 | −4.8% | pass | yes |
+
+The web app already used libdeflate, so about 1% of each gain is not new there.
+Most of UltimateRPG's gain is 1,132 unused textures in `textures/items/<folder>`
+that the old sweep mistook for vanilla paths. packitriedtoconvert was only
+checked in default mode (49,601,377 bytes; lossless, reproducible); its
+single-threaded max run takes too long.
+
+| Change | Effect | Proof it is lossless |
+|---|---|---|
+| Compact layout: short names for textures and attachables, geometry / animation / render controller files merged and deduplicated | −3.8% … −33.4% | verifier resolves every reference to the pixels or definition behind it; mappings byte-identical |
+| Ogg Vorbis: Huffman codebooks rebuilt for the file, pages repacked | −1.6% … −7.6% of sound bytes (0% on CropAndKettle, already optimized) | ffmpeg decodes both to identical PCM on ~320 files (`vorbis.mts`); each file is also re-parsed before it is used |
+| `crushPng` after oxipng, images up to 512² | −0.1% … −1.4% of PNG bytes | decoded pixels equal, hidden colours included |
+
+**Not tested in a Bedrock client.** Merged geometry files follow the documented
+format, and vanilla ships merged animation files, but nobody has loaded one of
+these packs in game yet. `compactLayout: false` turns the layout off.
+
+### Java pack optimizer (`optimizeJavaPack`, `java.mts`)
+
+| Pack | Before | After | Δ | `verifyJavaPack` issues |
+|---|---:|---:|---:|---:|
+| resourcepack-66b2dcc | 1,925,441 | 1,305,877 | −32.2% | 0 |
+| packitriedtoconvert | 6,846,546 | 4,844,011 | −29.2% | 0 |
+| pack_3 | 1,224,692 | 913,758 | −25.4% | 0 |
+| UltimateRPG | 3,143,702 | 2,385,596 | −24.1% | 0 |
+| Stellarity | 5,258,402 | 4,469,194 | −15.0% | 0 |
+| CropAndKettle | 7,725,032 | 7,641,923 | −1.1% | 0 |
+
+CropAndKettle's author already optimized its PNGs, JSON and sounds.

@@ -23,10 +23,13 @@ const MAX_TOTAL_SIZE = 1024 * 1024 * 1024;
 export function DropZone({
   onFiles,
   selected,
+  single = false,
 }: {
   onFiles: (files: File[]) => void;
   /** Staged packs in priority order; selection doesn't start the conversion. */
   selected: File[];
+  /** Take one .zip only; dropping another replaces it. */
+  single?: boolean;
 }) {
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,11 +42,13 @@ export function DropZone({
       const rejected: string[] = [];
       const isDuplicate = (f: File, list: File[]): boolean =>
         list.some((s) => s.name === f.name && s.size === f.size);
-      let total = selected.reduce((n, f) => n + f.size, 0);
-      for (const file of files) {
+      const kept = single ? [] : selected;
+      const extensions = single ? [".zip"] : VALID_EXTENSIONS;
+      let total = kept.reduce((n, f) => n + f.size, 0);
+      for (const file of single ? files.slice(0, 1) : files) {
         const lower = file.name.toLowerCase();
-        if (!VALID_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
-          rejected.push(`"${file.name}" is not a .zip, .mcpack or .tar.gz`);
+        if (!extensions.some((ext) => lower.endsWith(ext))) {
+          rejected.push(`"${file.name}" is not a ${single ? ".zip" : ".zip, .mcpack or .tar.gz"}`);
           continue;
         }
         if (file.size > MAX_FILE_SIZE) {
@@ -54,7 +59,7 @@ export function DropZone({
         // copies of one pack dropped together would otherwise both be added and
         // then collide on their React key, making the reorder buttons act on
         // the wrong row.
-        if (isDuplicate(file, selected) || isDuplicate(file, accepted)) {
+        if (isDuplicate(file, kept) || isDuplicate(file, accepted)) {
           rejected.push(`"${file.name}" is already added`);
           continue;
         }
@@ -70,9 +75,9 @@ export function DropZone({
       // Report every rejection, even when something else in the same drop was
       // accepted — otherwise files vanish silently.
       setError(rejected.length > 0 ? rejected.join(" · ") : null);
-      if (accepted.length > 0) onFiles([...selected, ...accepted]);
+      if (accepted.length > 0) onFiles([...kept, ...accepted]);
     },
-    [onFiles, selected],
+    [onFiles, selected, single],
   );
 
   const move = (from: number, to: number): void => {
@@ -131,15 +136,17 @@ export function DropZone({
         </div>
         <div style={{ color: "var(--muted)", marginTop: 6 }}>
           {selected.length === 0
-            ? ".zip, .mcpack, or .tar.gz — drop several to merge them into one Bedrock pack"
-            : `${(total / 1024 / 1024).toFixed(1)} MB total — click to add another pack`}
+            ? single
+              ? "One .zip at a time"
+              : ".zip, .mcpack, or .tar.gz — drop several to merge them into one Bedrock pack"
+            : `${(total / 1024 / 1024).toFixed(1)} MB total — click to ${single ? "pick a different" : "add another"} pack`}
         </div>
         {error !== null && <div style={{ color: "var(--err)", marginTop: 12, fontSize: 13 }}>{error}</div>}
         <input
           ref={inputRef}
           type="file"
-          multiple
-          accept=".zip,.mcpack,.tar.gz,.tgz,application/gzip"
+          multiple={!single}
+          accept={single ? ".zip" : ".zip,.mcpack,.tar.gz,.tgz,application/gzip"}
           style={{ display: "none" }}
           onChange={(e) => {
             add([...(e.target.files ?? [])]);
@@ -148,7 +155,7 @@ export function DropZone({
         />
       </div>
 
-      {selected.length > 0 && (
+      {selected.length > 0 && !single && (
         <div
           style={{
             background: "var(--panel)",
