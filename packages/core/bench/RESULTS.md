@@ -239,11 +239,52 @@ these packs in game yet. `compactLayout: false` turns the layout off.
 
 | Pack | Before | After | Δ | `verifyJavaPack` issues |
 |---|---:|---:|---:|---:|
-| resourcepack-66b2dcc | 1,925,441 | 1,305,877 | −32.2% | 0 |
-| packitriedtoconvert | 6,846,546 | 4,844,011 | −29.2% | 0 |
-| pack_3 | 1,224,692 | 913,758 | −25.4% | 0 |
-| UltimateRPG | 3,143,702 | 2,385,596 | −24.1% | 0 |
-| Stellarity | 5,258,402 | 4,469,194 | −15.0% | 0 |
-| CropAndKettle | 7,725,032 | 7,641,923 | −1.1% | 0 |
+| resourcepack-66b2dcc | 1,925,441 | 1,302,136 | −32.4% | 0 |
+| packitriedtoconvert | 6,846,546 | 4,842,795 | −29.3% | 0 |
+| pack_3 | 1,224,692 | 913,655 | −25.4% | 0 |
+| UltimateRPG | 3,143,702 | 2,384,504 | −24.1% | 0 |
+| Stellarity | 5,258,402 | 4,468,325 | −15.0% | 0 |
+| CropAndKettle | 7,725,032 | 7,641,457 | −1.1% | 0 |
 
 CropAndKettle's author already optimized its PNGs, JSON and sounds.
+
+## Split animations, size inside the zip (2026-12-24, second pass)
+
+`.mcpack` bytes. "Before" is the section above, at maximum compression;
+packitriedtoconvert had only been measured in default mode.
+
+| Pack | Before (max) | Web default now | Max now | Max Δ |
+|---|---:|---:|---:|---:|
+| packitriedtoconvert | 49,601,377 (default) | 3,606,604 | not run | −92.7% (default) |
+| CropAndKettle | 7,069,847 | 5,745,466 | 5,744,795 | −18.7% |
+| pack_3 | 742,641 | 663,690 | 662,512 | −10.8% |
+| Stellarity | 3,848,096 | 3,735,244 | 3,732,119 | −3.0% |
+| resourcepack-66b2dcc | 817,365 | 807,641 | 804,802 | −1.5% |
+| UltimateRPG | 406,740 | 406,111 | 404,019 | −0.7% |
+
+The web default now beats the old maximum on every pack.
+
+`verify.mts --compact --libdeflate`: all six packs lossless and reproducible,
+mappings unchanged. With `--oxipng` at level 4 the same holds for five;
+packitriedtoconvert was not run at maximum, it takes too long in Node.
+
+| Change | Effect | Check |
+|---|---|---|
+| One part per animated texture instead of an atlas per combination of frames | packitriedtoconvert −90.2%, CropAndKettle −18.4%, others 0 … −2.5% | `splitParts.mts`: 3.3 million faces, same place and pixels |
+| Colour under transparent pixels cleared in model textures (entity materials sample the nearest pixel, alpha-tested ones skip these) | pack_3 −7.3%, others 0 … −0.9% | unit test; an opaque material keeps the bled colour |
+| `crushPng` picks by size inside the zip, and runs at every level on images up to 64² and on mostly blank sheets | new default against old default, PNG bytes: −0.2% … −21% | decoded pixels equal, hidden colours included |
+| Numbers cut to what a 32-bit float holds, similar geometries next to each other | together about −7% on packitriedtoconvert | verifier compares them as 32-bit floats |
+| libdeflate level 12 for every zip, sounds included | −0.2% … −0.8%, under 0.5 s | – |
+
+**Bug fixed on the way:** since 58c0345 (2026-07-31) face UVs were scaled by
+`texture_size`, which garbled every model with an HD texture. Java UVs are
+always 0–16. Baselines from before the fix are kept above as measured.
+
+Measured and left out: blanking unused texels (nothing left after the UV fix),
+UVs in 16 units (bigger), 3-character name tag, cube key and face order, faces
+that are fully transparent, zopfli on text (≤ 0.08%), stored IDAT, merged files
+over 4 MB (0.56%, costs phone memory), other colours for the icon ring (±0.5%).
+
+Would need a test in a Bedrock client first: textures at the pack root (about
+−4% on UltimateRPG), `uv_anim` sheets for interpolated frames (about −8% on
+Stellarity), leaving out translations equal to en_US (−1.6% on Stellarity).

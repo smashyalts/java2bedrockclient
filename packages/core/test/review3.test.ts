@@ -203,7 +203,7 @@ describe("round 3 fixes", () => {
       packName: "Deflate",
       zipDeflater: (data, level) => {
         calls++;
-        expect(level).toBe(6);
+        expect(level).toBe(12);
         return deflateSync(data, { level: 6 });
       },
     });

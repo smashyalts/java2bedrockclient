@@ -6,7 +6,7 @@ import { convertPack, optimizeJavaPack, readZip } from "../src/index.js";
 import { optimizeOgg, vorbisIdentity } from "../src/audio/vorbis.js";
 import { compactLayout, layoutTag } from "../src/bedrock/compactLayout.js";
 import { isVanillaTexturePath } from "../src/bedrock/vanillaTextureRoots.js";
-import { decodePng, readPngHeader } from "../src/image/png.js";
+import { decodePng, readPngHeader, settleModelTexture } from "../src/image/png.js";
 import { crushPng } from "../src/image/pngCrush.js";
 import { VirtualFs } from "../src/io/vfs.js";
 import { minifyJsonText } from "../src/java/minifyJson.js";
@@ -219,6 +219,17 @@ describe("crushPng", () => {
     expect(crushPng(png(1, 1, () => [5, 6, 7, 8]), zlib)).toBeUndefined();
   });
 
+  it("quick mode takes small images and mostly blank sheets of any size", () => {
+    const glyph = (x: number, y: number): number[] =>
+      x < 60 && y < 40 && (x ^ y) % 5 < 2 ? [x * 4, y * 6, (x * y) & 255, 255] : [0, 0, 0, 0];
+    const sheet = png(700, 700, glyph);
+    const out = crushPng(sheet, zlib, true)!;
+    expect(out.length).toBeLessThan(sheet.length);
+    expect(decodePng(out).data).toEqual(decodePng(sheet).data);
+    expect(crushPng(cases["few colours"]!, zlib, true)).toBeDefined();
+    expect(crushPng(png(100, 100, (x, y) => [x, y, 0, 255]), zlib, true)).toBeUndefined();
+  });
+
   it("leaves 16-bit images alone", () => {
     const data = new Uint16Array(8 * 8 * 4).map((_, i) => i * 251);
     expect(crushPng(new Uint8Array(encode({ width: 8, height: 8, data, channels: 4, depth: 16 })), zlib)).toBeUndefined();
@@ -305,5 +316,63 @@ describe("optimizeJavaPack", () => {
 
   it("rejects a zip that is not a resource pack", async () => {
     await expect(optimizeJavaPack(zipOf({ "readme.txt": "hi" }))).rejects.toThrow(/no assets folder/);
+  });
+});
+
+describe("compact geometry", () => {
+  const cube = (n: number) => ({ origin: [n, 0, 0], size: [1, 2, 3], uv: { north: { uv: [0, 0], uv_size: [n, n] } } });
+  const pack = (values: Record<string, number[]>): VirtualFs => {
+    const vfs = new VirtualFs();
+    for (const [name, cubes] of Object.entries(values)) {
+      vfs.writeJson(`models/entity/geyser_custom/${name}.geo.json`, {
+        format_version: "1.16.0",
+        "minecraft:geometry": [
+          {
+            description: { identifier: `geometry.geyser_custom.${name}`, texture_width: 16, texture_height: 16 },
+            bones: [{ name: "b", cubes: cubes.map(cube) }],
+          },
+        ],
+      });
+    }
+    return vfs;
+  };
+  const cubesIn = (vfs: VirtualFs): number[][] =>
+    vfs
+      .list({ prefix: "models/" })
+      .flatMap((p) => JSON.parse(vfs.readText(p)!)["minecraft:geometry"])
+      .map((g) => g.bones[0].cubes.map((c: { origin: number[] }) => c.origin[0]));
+
+  it("drops only the digits a 32-bit float cannot hold", () => {
+    const numbers = [3.6666799999999995, -3.2231300000000003, 0.1, 1 / 3, 16777217, 1e-7, -0.25, 0, 1e300];
+    const vfs = pack({ a: numbers });
+    compactLayout(vfs, { packName: "p", externalText: "" });
+    const [out] = cubesIn(vfs);
+    expect(out!.map(Math.fround)).toEqual(numbers.map(Math.fround));
+    expect(out!.slice(0, 3)).toEqual([3.66668, -3.22313, 0.1]);
+    expect(out![8]).toBe(1e300);
+  });
+
+  it("puts geometries that share cubes next to each other", () => {
+    const vfs = pack({ a: [1, 2, 3, 4], b: [11, 12, 13, 14], c: [1, 2, 3, 5], d: [11, 12, 13, 15] });
+    compactLayout(vfs, { packName: "p", externalText: "" });
+    expect(cubesIn(vfs)).toEqual([[1, 2, 3, 4], [1, 2, 3, 5], [11, 12, 13, 14], [11, 12, 13, 15]]);
+  });
+});
+
+describe("settleModelTexture", () => {
+  const image = () => ({ width: 3, height: 1, data: new Uint8Array([9, 8, 7, 0, 1, 2, 3, 0, 40, 50, 60, 255]) });
+
+  it("clears colour under transparent pixels when the material never draws them", () => {
+    for (const material of ["entity_alphatest_one_sided", "entity_alphablend"]) {
+      const img = image();
+      settleModelTexture(img, material);
+      expect([...img.data]).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 40, 50, 60, 255]);
+    }
+  });
+
+  it("keeps the bled colour for a material that could show it", () => {
+    const img = image();
+    settleModelTexture(img, "entity");
+    expect([...img.data]).toEqual([9, 8, 7, 0, 40, 50, 60, 0, 40, 50, 60, 255]);
   });
 });

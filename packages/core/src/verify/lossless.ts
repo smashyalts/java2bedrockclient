@@ -35,7 +35,8 @@ import { precheckPngBytes, repairPngStream } from "../image/png.js";
  * brought into one layout ({@link resolveLayout}): every attachable is looked
  * up by its identifier and has the geometry, animations and render controllers
  * it names written out in place of their ids. If those agree, the client
- * builds the same item whatever the files were called.
+ * builds the same item whatever the files were called. Numbers in those
+ * definitions are compared as the 32-bit floats the client stores.
  *
  * The PNG decoder here is deliberately not the converter's (that one is
  * fast-png plus our own expansion in image/png.ts): UPNG inflates and
@@ -349,11 +350,11 @@ function resolveLayout(vfs: VirtualFs, externalText: string): VirtualFs {
     if (value !== undefined && folder === "models") {
       for (const g of value["minecraft:geometry"] as { description: Record<string, unknown> }[]) {
         const { identifier, ...description } = g.description;
-        define(String(identifier), [folder, value["format_version"], { ...g, description }]);
+        define(String(identifier), [folder, value["format_version"], asFloats({ ...g, description })]);
       }
     } else if (value !== undefined && (folder === "animations" || folder === "render_controllers")) {
       for (const [id, def] of Object.entries(value[folder] as Record<string, unknown>)) {
-        define(id, [folder, value["format_version"], def]);
+        define(id, [folder, value["format_version"], asFloats(def)]);
       }
     } else if (value !== undefined && folder === "attachables") {
       attachables.push(value);
@@ -393,6 +394,14 @@ function resolveLayout(vfs: VirtualFs, externalText: string): VirtualFs {
   const named = [...definitions].filter(([id]) => mentioned.has(id));
   out.writeJson("definitions.json", { distinct, named: Object.fromEntries(named), problems });
   return out;
+}
+
+/**
+ * Numbers as the client holds them, in 32 bits: the compact layout leaves out
+ * digits beyond that, and nothing else about a number may change.
+ */
+function asFloats(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value, (_key, v: unknown) => (typeof v === "number" ? Math.fround(v) : v)));
 }
 
 /** Every string in any JSON that looks like a texture path, extension stripped. */

@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { crushPng } from "../src/image/pngCrush.js";
+import { crushPng, smallestInZip } from "../src/image/pngCrush.js";
 
 export async function createOxipngRecompressor(level = 4) {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -20,17 +20,14 @@ export async function createOxipngRecompressor(level = 4) {
         // Same steps as apps/web/src/worker/zopfli.worker.ts, failures included.
         let best = b;
         try {
-          const out = new Uint8Array(oxi.optimise(b, level, false, false));
-          if (out.length < best.length) best = out;
+          best = smallestInZip([b, new Uint8Array(oxi.optimise(b, level, false, false))], ld.zlib);
         } catch {
           // keep the bytes we have
         }
-        if (level >= 4) {
-          try {
-            best = crushPng(best, ld.zlib) ?? best;
-          } catch {
-            // keep oxipng's result
-          }
+        try {
+          best = crushPng(best, ld.zlib, level < 4) ?? best;
+        } catch {
+          // keep oxipng's result
         }
         return best === b ? undefined : best;
       });

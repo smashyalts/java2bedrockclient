@@ -2,7 +2,7 @@
 // Converts with the optimizer off (reference) and on, at a pinned build time,
 // verifies the optimized pack loses nothing, and converts once more to check
 // the bytes are reproducible. Exit code 1 on any failure.
-// Usage: node <flags> verify.mts <pack.zip> [--max] [--oxipng] [--compact] [--libdeflate]
+// Usage: node <flags> verify.mts <pack.zip> [--max] [--oxipng [--web-default]] [--compact] [--libdeflate]
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ const bytes = new Uint8Array(fs.readFileSync(input));
 const packName = path.basename(input).replace(/\.(zip|mcpack|tar\.gz|tgz)$/i, "");
 const buildTime = 1_700_000_000;
 const maxCompression = args.includes("--max") || args.includes("--oxipng");
-const recompressor = args.includes("--oxipng") ? await createOxipngRecompressor() : undefined;
+const recompressor = args.includes("--oxipng") ? await createOxipngRecompressor(args.includes("--web-default") ? 2 : 4) : undefined;
 
 const compactLayout = args.includes("--compact");
 const zipDeflater = args.includes("--libdeflate") ? await loadLibdeflate() : undefined;

@@ -271,7 +271,7 @@ export function App() {
               />
               <span>
                 <b style={{ color: "var(--text)" }}>Maximum compression</b> — raises oxipng from the
-                default level 2 to the level below, tries more palette orders and color formats, and uses libdeflate level 12 for the zip; a few % smaller
+                default level 2 to the level below, and searches palette orders and color formats on bigger textures too; usually about 1% smaller
                 packs at the cost of noticeably more time on big packs.
               </span>
             </label>

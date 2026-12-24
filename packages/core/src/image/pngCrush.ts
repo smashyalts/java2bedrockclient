@@ -12,6 +12,10 @@ import { decodePng, pngChunk, readPngHeader, assemblePng, type RgbaImage } from 
  * Candidates are ranked with a quicker deflate and only the best few are
  * deflated at full effort.
  *
+ * What counts is the size inside the zip, not the size of the PNG. The zip
+ * deflates every file once more, and on a small sprite that takes a tenth off
+ * the headers and palette, by an amount that differs between candidates.
+ *
  * Every 8-bit RGBA sample is preserved, including the colour of fully
  * transparent pixels (shaders and bilinear filtering can both see it).
  */
@@ -21,8 +25,12 @@ export type ZlibCompressor = (data: Uint8Array, level: number) => Uint8Array;
 
 /** Above this many pixels only the candidates that usually win are tried. */
 const FULL_SEARCH_PIXELS = 256 * 256;
-/** Beyond this the gain over oxipng is about 0.1% for seconds per file. */
+/** Beyond this the search gains about 0.1% over oxipng for seconds per file. */
 const MAX_PIXELS = 512 * 512;
+/** Up to this size the search takes milliseconds. */
+const QUICK_PIXELS = 64 * 64;
+/** Largest mostly blank sheet to encode, 2048². */
+const MAX_SHEET_PIXELS = 2048 * 2048;
 /** Lowest level with libdeflate's near-optimal parser; ranking with a faster one picks worse finalists. */
 const RANK_LEVEL = 10;
 const FINAL_LEVEL = 12;
@@ -43,45 +51,88 @@ type Filter = 0 | 1 | 2 | 3 | 4 | "sum" | "entropy";
 const ALL_FILTERS: readonly Filter[] = [0, 1, 2, 4, "sum", "entropy"];
 const COMMON_FILTERS: readonly Filter[] = [0, "sum"];
 
-/** Smaller PNG with the same pixels, or undefined when there is none. */
-export function crushPng(bytes: Uint8Array, zlib: ZlibCompressor): Uint8Array | undefined {
+/** Bytes a file takes inside a zip, which stores it when deflating does not help. */
+export function zippedSize(bytes: Uint8Array, zlib: ZlibCompressor): number {
+  // The zip holds the raw stream, without zlib's 2-byte header and checksum.
+  return Math.min(bytes.length, zlib(bytes, FINAL_LEVEL).length - 6);
+}
+
+/** The encoding that takes the least room inside a zip; the first one on a tie. */
+export function smallestInZip(encodings: Uint8Array[], zlib: ZlibCompressor): Uint8Array {
+  const sizes = encodings.map((bytes) => zippedSize(bytes, zlib));
+  return encodings[sizes.indexOf(Math.min(...sizes))]!;
+}
+
+/**
+ * PNG with the same pixels that zips smaller, or undefined when there is none.
+ * `quick` searches only small images and mostly blank sheets, which is where
+ * oxipng's fast levels leave the most behind.
+ */
+export function crushPng(bytes: Uint8Array, zlib: ZlibCompressor, quick = false): Uint8Array | undefined {
   const header = readPngHeader(bytes);
   // 16-bit samples do not survive the 8-bit decode.
-  if (header === undefined || header.bitDepth > 8 || header.width * header.height > MAX_PIXELS) return undefined;
-  const best = crushImage(decodePng(bytes), zlib);
-  return best.length < bytes.length ? best : undefined;
+  if (header === undefined || header.bitDepth > 8) return undefined;
+  const pixels = header.width * header.height;
+  if (pixels > MAX_SHEET_PIXELS) return undefined;
+  const image = decodePng(bytes);
+  let candidate: Uint8Array;
+  if (pixels <= (quick ? QUICK_PIXELS : MAX_PIXELS)) candidate = crushImage(image, zlib);
+  else if (isMostlyBlank(image)) candidate = encodeSheet(image, zlib);
+  else return undefined;
+  const best = smallestInZip([bytes, candidate], zlib);
+  return best === bytes ? undefined : best;
+}
+
+function isMostlyBlank(image: RgbaImage): boolean {
+  let blank = 0;
+  for (let i = 3; i < image.data.length; i += 4) if (image.data[i] === 0) blank++;
+  return blank * 4 > image.width * image.height * 3;
+}
+
+/**
+ * Glyph sheets: a few sprites on a big transparent canvas. Without a filter the
+ * sprites' repeated rows and the blank rows stay byte-identical, which a strong
+ * deflate exploits better than any filter, so there is little to search.
+ */
+function encodeSheet(image: RgbaImage, zlib: ZlibCompressor): Uint8Array {
+  const found = [...layouts(image, false)];
+  const indexed = found.filter((l) => l.colorType === 3);
+  return smallestInZip(
+    (indexed.length > 0 ? indexed : found).map((layout) => encode(image, layout, 0, zlib, FINAL_LEVEL)),
+    zlib,
+  );
+}
+
+function encode(image: RgbaImage, layout: Layout, filter: Filter, zlib: ZlibCompressor, level: number): Uint8Array {
+  const ihdr = new Uint8Array(13);
+  const view = new DataView(ihdr.buffer);
+  view.setUint32(0, image.width);
+  view.setUint32(4, image.height);
+  ihdr[8] = layout.depth;
+  ihdr[9] = layout.colorType;
+  return assemblePng([
+    pngChunk("IHDR", ihdr),
+    ...layout.chunks,
+    pngChunk("IDAT", zlib(applyFilter(layout, image.height, filter), level)),
+    pngChunk("IEND", new Uint8Array(0)),
+  ]);
 }
 
 export function crushImage(image: RgbaImage, zlib: ZlibCompressor): Uint8Array {
-  const { width, height } = image;
-  const full = width * height <= FULL_SEARCH_PIXELS;
+  const full = image.width * image.height <= FULL_SEARCH_PIXELS;
   let finalists: { layout: Layout; filter: Filter; size: number }[] = [];
   for (const layout of layouts(image, full)) {
-    const overhead = layout.chunks.reduce((n, c) => n + c.length, 0);
     for (const filter of full ? ALL_FILTERS : COMMON_FILTERS) {
-      const size = overhead + zlib(applyFilter(layout, height, filter), RANK_LEVEL).length;
+      const size = zippedSize(encode(image, layout, filter, zlib, RANK_LEVEL), zlib);
       finalists.push({ layout, filter, size });
     }
     // Filtered rows are rebuilt for the finalists; only layouts stay in memory.
     finalists = finalists.sort((a, b) => a.size - b.size).slice(0, FINALISTS);
   }
-  let best: Uint8Array | undefined;
-  for (const { layout, filter } of finalists) {
-    const ihdr = new Uint8Array(13);
-    const view = new DataView(ihdr.buffer);
-    view.setUint32(0, width);
-    view.setUint32(4, height);
-    ihdr[8] = layout.depth;
-    ihdr[9] = layout.colorType;
-    const png = assemblePng([
-      pngChunk("IHDR", ihdr),
-      ...layout.chunks,
-      pngChunk("IDAT", zlib(applyFilter(layout, height, filter), FINAL_LEVEL)),
-      pngChunk("IEND", new Uint8Array(0)),
-    ]);
-    if (best === undefined || png.length < best.length) best = png;
-  }
-  return best!;
+  return smallestInZip(
+    finalists.map(({ layout, filter }) => encode(image, layout, filter, zlib, FINAL_LEVEL)),
+    zlib,
+  );
 }
 
 const red = (c: number): number => c >>> 24;

@@ -133,7 +133,9 @@ async function optimizeImages(
     const original = originals[i]!;
     let candidate = pooled !== undefined ? pooled[i] : reencode(original);
     if (candidate !== undefined && !formatAllowed(original, candidate, legacy, FIXED_FORMAT.test(path))) candidate = undefined;
-    keepSmaller(vfs, path, original, candidate, count);
+    // The pool only returns encodings that zip smaller, even if the file is not.
+    if (pooled !== undefined && candidate !== undefined) replace(vfs, path, original, candidate, count);
+    else keepSmaller(vfs, path, original, candidate, count);
     if (pooled === undefined) onProgress(i + 1, paths.length);
   }
   return count;
@@ -146,11 +148,18 @@ function keepSmaller(
   candidate: Uint8Array | undefined,
   count: OptimizeCount,
 ): void {
+  if (candidate !== undefined && candidate.length < original.length) {
+    replace(vfs, path, original, candidate, count);
+    return;
+  }
   count.before += original.length;
-  const smaller = candidate !== undefined && candidate.length < original.length ? candidate : undefined;
-  count.after += (smaller ?? original).length;
-  if (smaller === undefined) return;
-  vfs.write(path, smaller);
+  count.after += original.length;
+}
+
+function replace(vfs: VirtualFs, path: string, original: Uint8Array, bytes: Uint8Array, count: OptimizeCount): void {
+  count.before += original.length;
+  count.after += bytes.length;
+  vfs.write(path, bytes);
   count.changed++;
 }
 

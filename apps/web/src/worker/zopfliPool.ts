@@ -7,9 +7,18 @@ interface Reply {
 
 /** Per-file zopfli budget. Some browsers never initialize the zopfli wasm, so
  *  a job can hang forever; if one exceeds this we drop it (keep the original)
- *  and recycle the worker, guaranteeing the pass completes. A real recompress
- *  of a ≤4MB texture finishes in a couple of seconds, so this is generous. */
-const JOB_TIMEOUT_MS = 12000;
+ *  and recycle the worker, guaranteeing the pass completes. Ordinary textures
+ *  take well under a second. */
+const JOB_TIMEOUT_MS = 12_000;
+/** Added for a 2048×2048 glyph sheet, which alone can take 10 s on a slow CPU. */
+const SHEET_TIMEOUT_MS = 40_000;
+
+function timeoutFor(png: Uint8Array): number {
+  if (png.length < 24) return JOB_TIMEOUT_MS;
+  const ihdr = new DataView(png.buffer, png.byteOffset + 16, 8);
+  const share = (ihdr.getUint32(0) * ihdr.getUint32(4)) / 2048 ** 2;
+  return JOB_TIMEOUT_MS + SHEET_TIMEOUT_MS * Math.min(share, 1);
+}
 
 function spawn(): Worker {
   return new Worker(new URL("./zopfli.worker.ts", import.meta.url), { type: "module" });
@@ -115,7 +124,7 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
             cleanup();
             finish(id, undefined); // keep the original PNG
             replaceAndContinue();
-          }, JOB_TIMEOUT_MS);
+          }, timeoutFor(pngs[id]!));
           timers.add(timer);
 
           // Do NOT transfer the input buffer — the VFS still holds it and needs

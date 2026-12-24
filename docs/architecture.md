@@ -115,8 +115,9 @@ ModelEngine post-step, result assembly and zip writing. Planned extractions:
 - **Web:** conversion runs in a module Web Worker through Comlink; encode and
   oxipng pools spawn lazily, replace dead workers, and bound every job with a
   timeout. Lossless optimization is on by default: oxipng level 2 over every PNG
-  (maxCompression raises it to level 4–6) and `libdeflate-wasm` raw DEFLATE for
-  the zip (level 6 default, level 12 max), both single-threaded/WASM and
+  plus `crushPng` on small images and glyph sheets (maxCompression raises oxipng to
+  level 4–6 and crushes images up to 512²) and `libdeflate-wasm` raw DEFLATE for
+  the zip (level 12), both single-threaded/WASM and
   GitHub-Pages compatible (see `docs/benchmarks.md`). Config zips are capped at
   16 files / 256 MB each / 512 MB aggregate before reading, passed by structured
   clone and used directly (no triple copy). Cancel rejects the pending
@@ -184,6 +185,10 @@ Ordered by leverage; each is independently shippable:
   report entry (see README Limitations).
 - Optimizer changes only what the client cannot see; `verify/lossless.ts`
   compares optimizer-on vs optimizer-off and fails closed on unverifiable input.
+- Animated 3D items are split into parts: one geometry and render controller for
+  everything still, one per animated texture (`geometryStage.ts`). `bench/splitParts.mts`
+  checks that this draws the same faces and pixels as a whole atlas per frame.
+- Face `uv`s are always 0–16. `texture_size` is Blockbench metadata; never scale by it.
 - `compactStage` runs last. It renames and merges files inside the pack only: ids
   that the Geyser mappings mention, vanilla texture paths and public item
   identifiers keep their names. Names start with a tag derived from the pack

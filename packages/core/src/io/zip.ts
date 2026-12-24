@@ -37,21 +37,21 @@ export interface WriteZipOptions {
   mtime?: number;
   /**
    * Optional raw-DEFLATE implementation (e.g. libdeflate-wasm in the browser).
-   * When provided it replaces fflate for every compressed entry; level 6 is
-   * used by default, level 12 when maxCompression is on. Output must be a raw
-   * RFC 1951 stream (no zlib/gzip header).
+   * When provided it replaces fflate for every compressed entry, at level 12:
+   * that takes under half a second on a 7 MB pack and saves 0.2–0.8% over
+   * level 6. Output must be a raw RFC 1951 stream (no zlib/gzip header).
    */
   deflateRaw?: (data: Uint8Array, level: number) => Uint8Array;
   /**
-   * Opt-in extra compression: with the built-in fflate path this also tries
-   * pako on large text; with an injected deflater it raises the level to 12.
+   * Opt-in extra compression for the built-in fflate path: also tries pako on
+   * large text.
    */
   maxCompression?: boolean;
 }
 
 const TEXT_EXTENSIONS = [".json", ".lang", ".mcmeta", ".txt", ".yml", ".yaml", ".properties", ".cfg", ".toml", ".xml"];
 /** Already-compressed payloads: deflating them again costs CPU for ~0 bytes. */
-const STORE_EXTENSIONS = [".ogg", ".zip", ".mcpack", ".mcaddon", ".jar", ".jpg", ".jpeg", ".webp", ".gz"];
+const STORE_EXTENSIONS = [".zip", ".mcpack", ".mcaddon", ".jar", ".jpg", ".jpeg", ".webp", ".gz"];
 /** Tiny entries: the deflate stream overhead can exceed the savings. */
 const MIN_DEFLATE_BYTES = 64;
 
@@ -62,10 +62,8 @@ function isTextEntry(path: string): boolean {
 }
 
 /** Entries that should be stored without a compressor pass (R3 perf). */
-function shouldStore(path: string, maxCompression: boolean): boolean {
+function shouldStore(path: string): boolean {
   const lower = path.toLowerCase();
-  // A short sound is a good part setup header, which still deflates a little.
-  if (maxCompression && lower.endsWith(".ogg")) return false;
   return STORE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
@@ -100,10 +98,10 @@ export function writeZip(vfs: VirtualFs, options: WriteZipOptions = {}): Uint8Ar
     if (name.length > 0xffff) throw new Error(`zip entry name too long (${name.length} bytes): ${path.slice(0, 80)}…`);
     let body: Uint8Array = data;
     let method = 0;
-    if (data.length >= MIN_DEFLATE_BYTES && !shouldStore(path, options.maxCompression === true)) {
+    if (data.length >= MIN_DEFLATE_BYTES && !shouldStore(path)) {
       const custom = options.deflateRaw;
       const deflated = custom !== undefined
-        ? custom(data, options.maxCompression ? 12 : 6)
+        ? custom(data, 12)
         : deflateSync(data, { level: 9 });
       if (deflated.length < body.length) {
         body = deflated;

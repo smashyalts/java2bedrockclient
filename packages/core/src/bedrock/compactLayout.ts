@@ -20,6 +20,9 @@ import { isVanillaTexturePath } from "./vanillaTextureRoots.js";
  *    entries collapse to one. Vanilla ships files with dozens of animations
  *    and geometries in the same format.
  *
+ * Numbers in those files lose the digits a 32-bit float cannot hold, and
+ * similar geometries are placed next to each other so deflate finds the overlap.
+ *
  * Attachables hold exactly one definition per file, so those are only renamed.
  *
  * Every short name starts with a tag derived from the pack name. A client can
@@ -205,17 +208,18 @@ function rewriteLayout(vfs: VirtualFs, options: CompactLayoutOptions): CompactLa
     }
   }
 
+  geometry.definitions = orderBySimilarity(geometry.definitions);
   const rewrite = (value: Json): Json => renameStrings(value, renames, { changed: false }) as Json;
   writeMerged(vfs, geometry, tag, (formatVersion, group) => ({
     format_version: formatVersion,
     "minecraft:geometry": group.map((d) => ({
-      ...d.value,
-      description: { identifier: d.id, ...(d.value["description"] as Json) },
+      ...(shortNumbers(d.value) as Json),
+      description: { identifier: d.id, ...(shortNumbers(d.value["description"]) as Json) },
     })),
   }));
   writeMerged(vfs, animation, tag, (formatVersion, group) => ({
     format_version: formatVersion,
-    animations: Object.fromEntries(group.map((d) => [d.id, d.value])),
+    animations: Object.fromEntries(group.map((d) => [d.id, shortNumbers(d.value)])),
   }));
   writeMerged(vfs, controller, tag, (formatVersion, group) => ({
     format_version: formatVersion,
@@ -291,6 +295,75 @@ function writeMerged(
     }
     flush();
   }
+}
+
+/**
+ * The same JSON with every number cut to the fewest digits that still give the
+ * same 32-bit float, which is what the client keeps. UV arithmetic in doubles
+ * leaves values like 3.6666799999999995, and those digits do not compress.
+ */
+function shortNumbers(value: unknown): unknown {
+  if (typeof value === "number") {
+    const float = Math.fround(value);
+    if (!Number.isFinite(float)) return value;
+    for (let digits = 1; digits < 10; digits++) {
+      const short = Number(value.toPrecision(digits));
+      if (Math.fround(short) === float) return short;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(shortNumbers);
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shortNumbers(v)]));
+  return value;
+}
+
+const SIGNATURE_SIZE = 32;
+/** Definitions compared per step; keeps packs with 10,000+ models quick. */
+const SIMILARITY_WINDOW = 1500;
+
+/**
+ * Puts definitions that share cubes next to each other: a sword and its longer
+ * variant, the pieces of a furniture set. Each is described by a MinHash of its
+ * cubes, and the most similar remaining one goes next.
+ */
+function orderBySimilarity(definitions: Definition[]): Definition[] {
+  const signatures = definitions.map((d) => {
+    const signature = new Uint32Array(SIGNATURE_SIZE).fill(0xffffffff);
+    for (const bone of Array.isArray(d.value["bones"]) ? d.value["bones"] : []) {
+      for (const cube of isObject(bone) && Array.isArray(bone["cubes"]) ? bone["cubes"] : []) {
+        const parts = isObject(cube) ? [[cube["origin"], cube["size"]], cube["uv"], [cube["pivot"], cube["rotation"]]] : [];
+        for (const part of parts) {
+          let hash = 0x811c9dc5;
+          for (const c of JSON.stringify(part) ?? "") hash = Math.imul(hash ^ c.charCodeAt(0), 0x01000193);
+          for (let i = 0; i < SIGNATURE_SIZE; i++) {
+            hash = Math.imul(hash ^ (hash >>> 15), 0x85ebca77 + i * 2) >>> 0;
+            if (hash < signature[i]!) signature[i] = hash;
+          }
+        }
+      }
+    }
+    return signature;
+  });
+  const left = definitions.map((_, i) => i);
+  const order: Definition[] = [];
+  let at = 0;
+  while (left.length > 0) {
+    const [current] = left.splice(at, 1) as [number];
+    order.push(definitions[current]!);
+    const signature = signatures[current]!;
+    let best = -1;
+    at = 0;
+    for (let i = 0; i < Math.min(left.length, SIMILARITY_WINDOW); i++) {
+      const other = signatures[left[i]!]!;
+      let score = 0;
+      for (let k = 0; k < SIGNATURE_SIZE; k++) if (signature[k] === other[k]) score++;
+      if (score > best) {
+        best = score;
+        at = i;
+      }
+    }
+  }
+  return order;
 }
 
 /**
