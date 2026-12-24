@@ -455,7 +455,7 @@ async function convertModel(
       elements,
       faceTexture,
       { width: atlas.image.width, height: atlas.image.height },
-      { flipFacing, textureSize: resolved.textureSize },
+      { flipFacing },
     ),
   );
   timeOp("json.write", () =>
@@ -763,7 +763,6 @@ async function pickIcon(
       },
       resolved.display["gui"],
       64,
-      resolved.textureSize ?? [16, 16],
     );
   }
 

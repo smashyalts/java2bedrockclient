@@ -68,10 +68,9 @@ export function renderModelIcon(
   lookup: FaceTextureLookup,
   guiDisplay: JavaDisplayTransform | undefined,
   size = 64,
-  textureSize: [number, number] = [16, 16],
 ): RgbaImage {
   return timeOp("icon.render", () =>
-    renderModelIconUntimed(elements, lookup, guiDisplay, size, textureSize),
+    renderModelIconUntimed(elements, lookup, guiDisplay, size),
   );
 }
 
@@ -80,9 +79,7 @@ function renderModelIconUntimed(
   lookup: FaceTextureLookup,
   guiDisplay: JavaDisplayTransform | undefined,
   size: number,
-  textureSize: [number, number],
 ): RgbaImage {
-  const [texSizeU, texSizeV] = textureSize;
   const rotationDeg = guiDisplay?.rotation ?? [30, 225, 0];
   const center: Vec3 = [8, 8, 8];
 
@@ -142,10 +139,10 @@ function renderModelIconUntimed(
   for (const face of faces) {
     const p = face.pts.map(toScreen);
     // Two triangles: 0-1-2 and 0-2-3, with UV corners (u1,v1)(u2,v1)(u2,v2)(u1,v2).
-    // Normalize the model uv (texture_size space) to 0–1 here so drawTriangle is
-    // resolution-agnostic — HD models set texture_size to e.g. [128,128].
-    const u1 = face.uv[0] / texSizeU, v1 = face.uv[1] / texSizeV;
-    const u2 = face.uv[2] / texSizeU, v2 = face.uv[3] / texSizeV;
+    // Normalize the model uv (always 0–16, see buildGeometry) to 0–1 here so
+    // drawTriangle is resolution-agnostic.
+    const u1 = face.uv[0] / 16, v1 = face.uv[1] / 16;
+    const u2 = face.uv[2] / 16, v2 = face.uv[3] / 16;
     const uvs: [number, number][] = [[u1, v1], [u2, v1], [u2, v2], [u1, v2]];
     drawTriangle(icon, [p[0]!, p[1]!, p[2]!], [uvs[0]!, uvs[1]!, uvs[2]!], face.image, face.shade);
     drawTriangle(icon, [p[0]!, p[2]!, p[3]!], [uvs[0]!, uvs[2]!, uvs[3]!], face.image, face.shade);
