@@ -9,9 +9,8 @@ export interface JavaModel {
   ambientocclusion?: boolean;
   gui_light?: "front" | "side";
   /**
-   * Resolution the element `uv` coordinates are authored against (default
-   * [16, 16]). HD models set e.g. [128, 128]; every face `uv` is then in 0–128
-   * space, not 0–16, so it must be normalized by this, not by a hardcoded 16.
+   * Blockbench's record of the texture resolution. Java ignores it, and face
+   * `uv`s are 0–16 whatever it says, so it must never be used to scale them.
    */
   texture_size?: [number, number];
 }
