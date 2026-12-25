@@ -224,6 +224,62 @@ describe("flipbook item animation", () => {
     }
   });
 
+  describe("splitting a model", () => {
+    const pack = (elements: object[]): Uint8Array =>
+      fixtureZip({
+        "pack.mcmeta": JSON.stringify({ pack: { pack_format: 15 } }),
+        "assets/minecraft/models/item/stick.json": JSON.stringify({
+          textures: { layer0: "minecraft:item/stick" },
+          overrides: [{ predicate: { custom_model_data: 1 }, model: "custom:item/m" }],
+        }),
+        "assets/custom/models/item/m.json": JSON.stringify({
+          textures: { still: "custom:item/still", moving: "custom:item/moving" },
+          elements,
+        }),
+        "assets/custom/textures/item/still.png": strip(1),
+        "assets/custom/textures/item/moving.png": strip(3),
+        "assets/custom/textures/item/moving.png.mcmeta": JSON.stringify({ animation: { frametime: 2 } }),
+      });
+    const element = (texture: string, to: number[]) => ({
+      from: [0, 0, 0],
+      to,
+      faces: { up: { uv: [0, 0, 16, 16], texture } },
+    });
+    const parts = async (elements: object[], options = {}): Promise<number> => {
+      const out = readZip((await convertPack(pack(elements), { packName: "P", compactLayout: false, ...options })).mcpack);
+      const [path] = out.list({ prefix: "models/entity/" });
+      return JSON.parse(out.readText(path!)!)["minecraft:geometry"].length;
+    };
+
+    it("stays whole with one frame, where nothing would draw the second part", async () => {
+      const elements = [element("#still", [16, 4, 16]), element("#moving", [8, 8, 8])];
+      expect(await parts(elements)).toBe(2);
+      expect(await parts(elements, { maxAnimationFrames: 1 })).toBe(1);
+    });
+
+    it("draws a still face last when it lies on top of an animated one", async () => {
+      const [still, moving] = [element("#still", [8, 4, 8]), element("#moving", [16, 4, 16])];
+      const order = async (elements: object[]): Promise<string[]> => {
+        const out = readZip((await convertPack(pack(elements), { packName: "P", compactLayout: false })).mcpack);
+        const read = (prefix: string): any => JSON.parse(out.readText(out.list({ prefix })[0]!)!);
+        const { description } = read("attachables/")["minecraft:attachable"];
+        const { render_controllers: controllers } = read("render_controllers/");
+        const geometries = read("models/entity/")["minecraft:geometry"];
+        return description.render_controllers.map((id: string) => {
+          const shortname = controllers[id].geometry.replace("Geometry.", "");
+          const { bones } = geometries.find((g: any) => g.description.identifier === description.geometry[shortname]);
+          const cube = bones.flatMap((b: any) => b.cubes ?? [])[0];
+          return cube.size[0] === 8 ? "still" : "moving";
+        });
+      };
+      expect(await order([moving, still])).toEqual(["moving", "still"]);
+      expect(await order([still, moving])).toEqual(["still", "moving"]);
+      expect(await order([moving, element("#still", [8, 5, 8])])).toEqual(["still", "moving"]); // another height
+      // Below in one place and on top in another: only the whole model keeps both.
+      expect(await parts([moving, still, element("#moving", [4, 4, 4])])).toBe(1);
+    });
+  });
+
   it("lays long animations out in columns, and falls back to files when a sheet would be too big", async () => {
     const wand = (frames: number, size: number, material?: string) => {
       const data = new Uint8Array(size * size * frames * 4).map((_, i) => (i % 4 === 3 ? 255 : (i / (size * size * 4)) | 0));

@@ -404,18 +404,87 @@ async function bakePart(
 
 /**
  * Split a model's textures into separately drawn parts: everything that never
- * changes in one, and each animated texture in its own. Stitching them together
+ * changes in one (or two, see below), and each animated texture in its own. Stitching them together
  * instead means shipping the whole atlas again for every frame, and with two
  * strips of different lengths for every combination of their frames.
  *
  * Materials that blend are drawn in face order, so those models stay whole.
+ * So does everything when the animation is cut to one frame: nothing moves, and
+ * an item without render controllers only draws its first part.
  */
-function splitParts(ctx: ConversionContext, loaded: Map<string, LoadedTexture>): Map<string, LoadedTexture>[] {
+function splitParts(
+  ctx: ConversionContext,
+  loaded: Map<string, LoadedTexture>,
+  resolved: PendingGeometry["resolved"],
+): Map<string, LoadedTexture>[] {
   const isAnimated = (t: LoadedTexture): boolean => t.frames.length > 1;
-  if (!ctx.options.splitAnimatedTextures || /blend/i.test(ctx.options.attachableMaterial)) return [loaded];
+  const { splitAnimatedTextures, maxAnimationFrames, attachableMaterial } = ctx.options;
+  const oneFrame = maxAnimationFrames > 0 && maxAnimationFrames < 2;
+  if (!splitAnimatedTextures || oneFrame || /blend/i.test(attachableMaterial)) return [loaded];
   const still = new Map([...loaded].filter(([, t]) => !isAnimated(t)));
   const moving = [...loaded].filter(([, t]) => isAnimated(t)).map((entry) => new Map([entry]));
-  return still.size > 0 ? [still, ...moving] : moving;
+  if (moving.length === 0) return [loaded];
+
+  // Where two faces overlap in one plane the one drawn last shows, and that has
+  // to stay the one that comes last in the model. Still textures that lie on
+  // top of an animated one therefore go into a part of their own, drawn last.
+  const pairs = overlappingTextures(resolved, /one_sided/i.test(attachableMaterial));
+  const onTop = new Set(pairs.filter(([below, above]) => !still.has(below) && still.has(above)).map(([, above]) => above));
+  const pick = (top: boolean): Map<string, LoadedTexture> => new Map([...still].filter(([id]) => onTop.has(id) === top));
+  const parts = [pick(false), ...moving, pick(true)].filter((part) => part.size > 0);
+  const partOf = new Map(parts.flatMap((part, i) => [...part.keys()].map((id) => [id, i] as const)));
+  return pairs.some(([below, above]) => partOf.get(below)! > partOf.get(above)!) ? [loaded] : parts;
+}
+
+/**
+ * Pairs of textures [below, above] with faces that overlap in one plane, by the
+ * order the whole model draws them. The client picks the order within a single
+ * element, so there a pair is listed both ways round.
+ */
+function overlappingTextures(resolved: PendingGeometry["resolved"], oneSided: boolean): [string, string][] {
+  interface Face {
+    texture: string;
+    element: number;
+    plane: number;
+    /** Extent along the two other axes. */
+    min: [number, number];
+    max: [number, number];
+  }
+  const pairs: [string, string][] = [];
+  const overlap = (x: Face, y: Face): boolean =>
+    Math.abs(x.plane - y.plane) < 1e-4 &&
+    [0, 1].every((n) => Math.min(x.max[n]!, y.max[n]!) - Math.max(x.min[n]!, y.min[n]!) > 1e-4);
+  // Faces turned the same way, in drawing order.
+  const groups = new Map<string, Face[]>();
+  for (const [index, element] of (resolved.elements ?? []).entries()) {
+    const { from, to, rotation } = element;
+    const turn = rotation === undefined || !rotation.angle ? "" : JSON.stringify(rotation);
+    for (const [side, face] of Object.entries(element.faces ?? {})) {
+      const texture = resolveTextureRef(resolved.textures, face.texture);
+      if (texture === undefined) continue;
+      const axis = side === "east" || side === "west" ? 0 : side === "up" || side === "down" ? 1 : 2;
+      const [a, b] = [0, 1, 2].filter((n) => n !== axis) as [number, number];
+      const far = side === "east" || side === "up" || side === "south";
+      const later: Face = {
+        texture,
+        element: index,
+        plane: far ? to[axis]! : from[axis]!,
+        min: [Math.min(from[a]!, to[a]!), Math.min(from[b]!, to[b]!)],
+        max: [Math.max(from[a]!, to[a]!), Math.max(from[b]!, to[b]!)],
+      };
+      // A one-sided material does not draw a face seen from behind.
+      const key = `${oneSided ? side : axis} ${turn}`;
+      const group = groups.get(key) ?? [];
+      groups.set(key, group);
+      for (const earlier of group) {
+        if (earlier.texture === texture || !overlap(earlier, later)) continue;
+        pairs.push([earlier.texture, texture]);
+        if (earlier.element === index) pairs.push([texture, earlier.texture]);
+      }
+      group.push(later);
+    }
+  }
+  return pairs;
 }
 
 /** Attachable file for a bedrock identifier; Bedrock reads the id inside, so the name only has to be unique. */
@@ -534,7 +603,7 @@ async function convertModel(
     return `textures/geyser_custom/atlases/${name}${n === 0 ? "" : `_f${n}`}`;
   };
   const parts: BakedPart[] = [];
-  for (const textures of splitParts(ctx, loaded)) {
+  for (const textures of splitParts(ctx, loaded, resolved)) {
     parts.push(await bakePart(ctx, textures, nextPath, atlasCache, enqueue));
   }
   const atlasDownscale = parts.find((p) => p.atlas.downscaled !== undefined)?.atlas;
@@ -645,7 +714,7 @@ async function convertModel(
               fps: part.fps,
               geometryShortname: i === 0 ? "default" : `a${i}`,
             })
-          : buildStaticRenderController(id);
+          : buildStaticRenderController(id, i === 0 ? "default" : `a${i}`, shortnames[0]!);
       Object.assign(controllers, file.render_controllers);
     }
     ctx.bedrock.writeJson(

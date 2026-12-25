@@ -67,15 +67,15 @@ export interface RenderControllerFile {
   render_controllers: Record<string, object>;
 }
 
-/** Render controller drawing the default geometry with one fixed texture. */
-export function buildStaticRenderController(id: string): RenderControllerFile {
+/** Render controller drawing one geometry with one fixed texture. */
+export function buildStaticRenderController(id: string, geometryShortname: string, textureShortname: string): RenderControllerFile {
   return {
     format_version: "1.10.0",
     render_controllers: {
       [id]: {
-        geometry: "Geometry.default",
+        geometry: `Geometry.${geometryShortname}`,
         materials: [{ "*": "Material.default" }],
-        textures: ["Texture.default"],
+        textures: [`Texture.${textureShortname}`],
       },
     },
   };

@@ -187,7 +187,9 @@ Ordered by leverage; each is independently shippable:
 - Optimizer changes only what the client cannot see; `verify/lossless.ts`
   compares optimizer-on vs optimizer-off and fails closed on unverifiable input.
 - Animated 3D items are split into parts: one geometry and render controller for
-  everything still, one per animated texture (`geometryStage.ts`). `bench/splitParts.mts`
+  everything still, one per animated texture (`geometryStage.ts`). Still textures that
+  overlap an animated face in the same plane and come later in the model get a part
+  drawn last, so what is on top does not change. `bench/splitParts.mts`
   checks that this draws the same faces and pixels as a whole atlas per frame.
 - Face `uv`s are always 0–16. `texture_size` is Blockbench metadata; never scale by it.
 - `compactStage` runs last. It renames and merges files inside the pack only: ids
