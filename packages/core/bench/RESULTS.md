@@ -400,7 +400,8 @@ pack_3). Tried in Chrome with replies held back, libdeflate blocked and the
 worker file missing.
 
 Checks: `verify.mts` with web defaults and `java.mts --fast` on all six packs;
-`verify.mts` at maximum compression on all but packitriedtoconvert;
+`verify.mts` at maximum compression on all six (packitriedtoconvert, 3,584,302
+bytes, just before the last change to the draw order);
 `splitParts.mts --sheets` on all six. No differences. Reading as the Java
 optimizer does gives what Java's `ZipFile` gives on 300 random zips with
 duplicate and case-variant names.
