@@ -25,6 +25,7 @@ import { flipbooksStage } from "./stages/flipbooksStage.js";
 import { soundsStage } from "./stages/soundsStage.js";
 import { langStage } from "./stages/langStage.js";
 import { fontsStage } from "./stages/fontsStage.js";
+import { menusStage } from "./stages/menusStage.js";
 import { paintingsStage } from "./stages/paintingsStage.js";
 import { blocksStage } from "./stages/blocksStage.js";
 import { packagingStage } from "./stages/packagingStage.js";
@@ -90,6 +91,7 @@ const STAGES: PipelineStage[] = [
   soundsStage,
   langStage,
   fontsStage,
+  menusStage,
   paintingsStage,
   packagingStage,
   optimizeStage,
@@ -193,6 +195,7 @@ export async function convertPack(
     animationSheets: options?.animationSheets ?? DEFAULT_OPTIONS.animationSheets,
     rootTextures: options?.rootTextures ?? DEFAULT_OPTIONS.rootTextures,
     dropEnglishDuplicates: options?.dropEnglishDuplicates ?? DEFAULT_OPTIONS.dropEnglishDuplicates,
+    menuBackgrounds: options?.menuBackgrounds ?? DEFAULT_OPTIONS.menuBackgrounds,
     optimizePack: options?.optimizePack ?? DEFAULT_OPTIONS.optimizePack,
     compactLayout: options?.compactLayout ?? DEFAULT_OPTIONS.compactLayout,
     maxCompression: options?.maxCompression ?? DEFAULT_OPTIONS.maxCompression,
