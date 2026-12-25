@@ -305,17 +305,19 @@ function writeMerged(
  * leaves values like 3.6666799999999995, and those digits do not compress.
  */
 function shortNumbers(value: unknown): unknown {
-  if (typeof value === "number") {
-    const float = Math.fround(value);
-    if (!Number.isFinite(float)) return value;
-    for (let digits = 1; digits < 10; digits++) {
-      const short = Number(value.toPrecision(digits));
-      if (Math.fround(short) === float) return short;
-    }
-    return value;
-  }
+  if (typeof value === "number") return Number.isInteger(value) && Math.abs(value) < 10 ? value : shortNumber(value);
   if (Array.isArray(value)) return value.map(shortNumbers);
   if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shortNumbers(v)]));
+  return value;
+}
+
+function shortNumber(value: number): number {
+  const float = Math.fround(value);
+  if (!Number.isFinite(float)) return value;
+  for (let digits = 1; digits < 10; digits++) {
+    const short = Number(value.toPrecision(digits));
+    if (Math.fround(short) === float) return short;
+  }
   return value;
 }
 

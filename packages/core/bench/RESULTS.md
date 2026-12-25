@@ -358,3 +358,39 @@ What the client has to do for each:
 Checks: `splitParts.mts --sheets` compares 3.3 million faces, same place and
 pixels; `verify.mts` with all three on is lossless for all six packs, five of
 them at maximum compression.
+
+## Review pass (2026-12-25)
+
+Losslessness fixes, each with a test:
+
+- The draw order of overlapping faces in one plane now survives splitting an
+  animated model. Three crossbows in packitriedtoconvert had a still plane drawn
+  before the animated face it lies on. Costs 4 bytes there; the other packs have
+  no such model.
+- `maxAnimationFrames: 1` no longer loses the animated parts of 3D items.
+- The Java optimizer keeps files whose names differ only in case, and of two
+  entries with one name the last, which is the one Java's `ZipFile` returns.
+
+Speed, CPU time per texture for `crushPng` with the slow deflate (average of a
+sample from the packs, old and new code run side by side):
+
+| Texture | Before | Now |
+|---|---:|---:|
+| 16² | 82 ms | 51 ms |
+| 32² | 174 ms | 137 ms |
+| 64² | 344 ms | 256 ms |
+| 128² | 891 ms | 483 ms |
+| 256² | 4066 ms | 3174 ms |
+
+It skips candidates with the same bytes as an earlier one (38% of them), and the
+deflate itself does the same work with fewer allocations. Part of the time saved
+goes into a third finalist for the slow deflate. `.mcpack` bytes at maximum
+compression: pack_3 658,718, UltimateRPG 400,813, resourcepack-66b2dcc 802,214.
+
+Unzipping small entries in one step instead of as a stream cuts the CPU time to
+read a pack of many small files by half or more (UltimateRPG 265 → 47 ms,
+resourcepack-66b2dcc 156 → 46 ms), with the same bytes out.
+
+Checks: `verify.mts` with web defaults and `java.mts --fast` on all six packs;
+`verify.mts` at maximum compression on pack_3, UltimateRPG and
+resourcepack-66b2dcc; `splitParts.mts --sheets` on all six. No differences.

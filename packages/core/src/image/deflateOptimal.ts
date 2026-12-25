@@ -51,10 +51,10 @@ for (let s = 0, base = 1; s < DISTANCES; s++) {
   base += 1 << DISTANCE_EXTRA[s]!;
 }
 
-function distanceSymbol(distance: number): number {
-  if (distance <= 4) return distance - 1;
-  const bits = 31 - Math.clz32(distance - 1);
-  return bits * 2 + (((distance - 1) >> (bits - 1)) & 1);
+/** Distance code by distance, 1 to 32768. */
+const DISTANCE_SYMBOL = new Uint8Array(WINDOW + 1);
+for (let s = 0; s < DISTANCES; s++) {
+  DISTANCE_SYMBOL.fill(s, DISTANCE_BASE[s]!, DISTANCE_BASE[s]! + (1 << DISTANCE_EXTRA[s]!));
 }
 
 /** For every position, the longest match per distance code, longest first. */
@@ -85,7 +85,7 @@ function findMatches(data: Uint8Array): Matches {
   const follow = (i: number, first: number, chain: Int32Array): void => {
     let left = MAX_CHAIN;
     for (let c = first; c >= 0 && i - c < WINDOW && left > 0; c = chain[c]!, left--) {
-      const symbol = distanceSymbol(i - c);
+      const symbol = DISTANCE_SYMBOL[i - c]!;
       const best = longest[symbol]!;
       if (best === limit || data[c] !== data[i] || (best > 0 && data[c + best] !== data[i + best])) continue;
       let l = Math.min(run[c]!, run[i]!, limit);
@@ -111,12 +111,18 @@ function findMatches(data: Uint8Array): Matches {
     follow(i, head[hash]!, previous);
     previous[i] = head[hash]!;
     head[hash] = i;
-    const found: number[] = [];
-    for (let s = 0; s < DISTANCES; s++) if (longest[s]! > 0) found.push(s);
-    found.sort((a, b) => longest[b]! - longest[a]! || a - b);
-    for (const s of found) {
-      lengths.push(longest[s]!);
-      distances.push(at[s]!);
+    // Insert in order of falling length; equal lengths stay nearest first.
+    const begin = lengths.length;
+    for (let s = 0; s < DISTANCES; s++) {
+      const length = longest[s]!;
+      if (length === 0) continue;
+      let to = lengths.length;
+      for (; to > begin && lengths[to - 1]! < length; to--) {
+        lengths[to] = lengths[to - 1]!;
+        distances[to] = distances[to - 1]!;
+      }
+      lengths[to] = length;
+      distances[to] = at[s]!;
     }
   }
   start[n] = lengths.length;
@@ -134,55 +140,68 @@ interface Costs {
   distance: Float64Array;
 }
 
+/** Work arrays of {@link parse}, reused between iterations. */
+interface ParseSpace {
+  cost: Float64Array;
+  viaLength: Uint16Array;
+  viaDistance: Uint16Array;
+}
+
 /** Cheapest way through data[from, to) at the given symbol costs. */
-function parse(data: Uint8Array, from: number, to: number, matches: Matches, costs: Costs): Parse {
+function parse(data: Uint8Array, from: number, to: number, matches: Matches, costs: Costs, space: ParseSpace): Parse {
   const n = to - from;
-  const cost = new Float64Array(n + 1).fill(Infinity);
-  const viaLength = new Uint16Array(n + 1);
-  const viaDistance = new Uint16Array(n + 1);
+  const { cost, viaLength, viaDistance } = space;
+  const { start, length: matchLength, distance: matchDistance } = matches;
+  const literalCost = costs.literal;
   const lengthCost = new Float64Array(MAX_MATCH + 1);
-  for (let l = MIN_MATCH; l <= MAX_MATCH; l++) lengthCost[l] = costs.literal[LENGTH_SYMBOL[l]!]! + LENGTH_EXTRA[l]!;
+  for (let l = MIN_MATCH; l <= MAX_MATCH; l++) lengthCost[l] = literalCost[LENGTH_SYMBOL[l]!]! + LENGTH_EXTRA[l]!;
+  const distanceCost = costs.distance.map((c, s) => c + DISTANCE_EXTRA[s]!);
+  cost.fill(Infinity);
   cost[0] = 0;
   for (let i = 0; i < n; i++) {
     const here = cost[i]!;
-    const literal = here + costs.literal[data[from + i]!]!;
+    const literal = here + literalCost[data[from + i]!]!;
     if (literal < cost[i + 1]!) {
       cost[i + 1] = literal;
       viaLength[i + 1] = 0;
     }
-    const end = matches.start[from + i + 1]!;
-    let m = matches.start[from + i]!;
+    const end = start[from + i + 1]!;
+    let m = start[from + i]!;
     if (m === end) continue;
     let cheapest = Infinity;
     let distance = 0;
     // From the longest length down, more and more distances become available.
-    for (let l = Math.min(matches.length[m]!, n - i); l >= MIN_MATCH; l--) {
-      for (; m < end && matches.length[m]! >= l; m++) {
-        const d = matches.distance[m]!;
-        const s = distanceSymbol(d);
-        const c = costs.distance[s]! + DISTANCE_EXTRA[s]!;
+    for (let l = Math.min(matchLength[m]!, n - i); l >= MIN_MATCH; ) {
+      for (; m < end && matchLength[m]! >= l; m++) {
+        const d = matchDistance[m]!;
+        const c = distanceCost[DISTANCE_SYMBOL[d]!]!;
         if (c < cheapest) {
           cheapest = c;
           distance = d;
         }
       }
-      const c = here + lengthCost[l]! + cheapest;
-      if (c < cost[i + l]!) {
-        cost[i + l] = c;
-        viaLength[i + l] = l;
-        viaDistance[i + l] = distance;
+      const until = m < end ? Math.max(MIN_MATCH - 1, matchLength[m]!) : MIN_MATCH - 1;
+      for (; l > until; l--) {
+        const c = here + lengthCost[l]! + cheapest;
+        if (c < cost[i + l]!) {
+          cost[i + l] = c;
+          viaLength[i + l] = l;
+          viaDistance[i + l] = distance;
+        }
       }
     }
   }
-  const length: number[] = [];
-  const value: number[] = [];
+  let symbols = 0;
+  for (let i = n; i > 0; i -= viaLength[i]! || 1) symbols++;
+  const length = new Uint16Array(symbols);
+  const value = new Uint16Array(symbols);
   for (let i = n; i > 0; ) {
     const l = viaLength[i]!;
-    length.push(l);
-    value.push(l === 0 ? data[from + i - 1]! : viaDistance[i]!);
-    i -= Math.max(1, l);
+    length[--symbols] = l;
+    value[symbols] = l === 0 ? data[from + i - 1]! : viaDistance[i]!;
+    i -= l || 1;
   }
-  return { length: Uint16Array.from(length.reverse()), value: Uint16Array.from(value.reverse()) };
+  return { length, value };
 }
 
 interface Histogram {
@@ -198,7 +217,7 @@ function count(p: Parse, from = 0, to = p.length.length): Histogram {
     if (l === 0) literal[p.value[i]!]!++;
     else {
       literal[LENGTH_SYMBOL[l]!]!++;
-      distance[distanceSymbol(p.value[i]!)]!++;
+      distance[DISTANCE_SYMBOL[p.value[i]!]!]!++;
     }
   }
   literal[END_OF_BLOCK] = 1;
@@ -279,68 +298,88 @@ interface Table {
 }
 
 const RUN_EXTRA = [2, 3, 7];
+/** The table's own counts, and at least four code lengths of 3 bits. */
+const MIN_TABLE_BITS = 14 + 4 * 3;
 
 function buildTable(literal: Uint8Array, distance: Uint8Array, rounds = 5): Table {
   let literals = LITERALS;
   while (literals > 257 && literal[literals - 1] === 0) literals--;
   let distances = DISTANCES;
   while (distances > 1 && distance[distances - 1] === 0) distances--;
-  const all = [...literal.subarray(0, literals), ...distance.subarray(0, distances)];
-  const n = all.length;
+  const n = literals + distances;
+  const all = new Uint8Array(n);
+  all.set(literal.subarray(0, literals));
+  all.set(distance.subarray(0, distances), literals);
+  // How many equal lengths follow from each position on, itself included.
   const run = new Uint16Array(n + 1);
   for (let i = n - 1; i >= 0; i--) run[i] = i + 1 < n && all[i + 1] === all[i] ? run[i + 1]! + 1 : 1;
 
-  let price = Array.from({ length: 19 }, () => 4);
-  let best: Table | undefined;
+  let price = new Uint8Array(19).fill(4);
+  const cost = new Uint16Array(n + 1);
+  let steps = new Uint8Array(n);
+  let symbols = new Uint8Array(n);
+  let best: { steps: Uint8Array; symbols: Uint8Array; code: Uint8Array; codeCount: number; bits: number } | undefined;
   for (let round = 0; round < rounds; round++) {
     // Cheapest split into single lengths and repeats at the current prices.
-    const cost = new Float64Array(n + 1);
-    const step = new Uint8Array(n);
+    const [again, zeros, manyZeros] = [price[16]! + 2, price[17]! + 3, price[18]! + 7];
     for (let i = n - 1; i >= 0; i--) {
-      cost[i] = price[all[i]!]! + cost[i + 1]!;
-      step[i] = 1;
-      const consider = (from: number, to: number, bits: number): void => {
-        for (let r = from; r <= to; r++) {
-          if (bits + cost[i + r]! < cost[i]!) {
-            cost[i] = bits + cost[i + r]!;
-            step[i] = r;
+      let symbol = all[i]!;
+      let step = 1;
+      let cheapest = price[symbol]! + cost[i + 1]!;
+      const repeats = run[i]!;
+      if (repeats >= 3) {
+        if (all[i] === 0) {
+          for (let r = 3; r <= 138 && r <= repeats; r++) {
+            const c = (r <= 10 ? zeros : manyZeros) + cost[i + r]!;
+            if (c < cheapest) {
+              cheapest = c;
+              step = r;
+              symbol = r <= 10 ? 17 : 18;
+            }
           }
         }
-      };
-      if (all[i] === 0) {
-        consider(3, Math.min(10, run[i]!), price[17]! + 3);
-        consider(11, Math.min(138, run[i]!), price[18]! + 7);
+        if (i > 0 && all[i - 1] === all[i]) {
+          for (let r = 3; r <= 6 && r <= repeats; r++) {
+            const c = again + cost[i + r]!;
+            if (c < cheapest) {
+              cheapest = c;
+              step = r;
+              symbol = 16;
+            }
+          }
+        }
       }
-      if (i > 0 && all[i - 1] === all[i]) consider(3, Math.min(6, run[i]!), price[16]! + 2);
-    }
-    const symbols: number[] = [];
-    const extras: number[] = [];
-    for (let i = 0; i < n; i += step[i]!) {
-      const r = step[i]!;
-      if (r === 1) {
-        symbols.push(all[i]!);
-        extras.push(0);
-      } else if (all[i] === 0 && !(r <= 6 && i > 0 && all[i - 1] === 0 && price[16]! + 2 < price[17]! + 3)) {
-        symbols.push(r <= 10 ? 17 : 18);
-        extras.push(r - (r <= 10 ? 3 : 11));
-      } else {
-        symbols.push(16);
-        extras.push(r - 3);
-      }
+      cost[i] = cheapest;
+      steps[i] = step;
+      symbols[i] = symbol;
     }
     const counts = new Uint32Array(19);
-    for (const s of symbols) counts[s]!++;
+    for (let i = 0; i < n; i += steps[i]!) counts[symbols[i]!]!++;
     const code = codeLengths(counts, 7);
     // A lone code would leave the tree incomplete, which some inflaters reject.
     if (counts.filter((c) => c > 0).length === 1) code[counts[0] === 0 ? 0 : 1] = 1;
     let codeCount = 19;
     while (codeCount > 4 && code[CODE_LENGTH_ORDER[codeCount - 1]!] === 0) codeCount--;
     let bits = 14 + codeCount * 3;
-    for (const s of symbols) bits += code[s]! + (s >= 16 ? RUN_EXTRA[s - 16]! : 0);
-    if (best === undefined || bits < best.bits) best = { literals, distances, symbols, extras, code, codeCount, bits };
-    price = Array.from(code, (l) => (l === 0 ? 7 : l));
+    for (let s = 0; s < 19; s++) bits += counts[s]! * (code[s]! + (s >= 16 ? RUN_EXTRA[s - 16]! : 0));
+    if (best === undefined || bits < best.bits) {
+      best = { steps, symbols, code, codeCount, bits };
+      steps = new Uint8Array(n);
+      symbols = new Uint8Array(n);
+    }
+    const next = code.map((l) => (l === 0 ? 7 : l));
+    // The same prices would only give the same table again.
+    if (next.every((p, i) => p === price[i])) break;
+    price = next;
   }
-  return best!;
+  const { code, codeCount, bits } = best!;
+  const table: Table = { literals, distances, symbols: [], extras: [], code, codeCount, bits };
+  for (let i = 0; i < n; i += best!.steps[i]!) {
+    const symbol = best!.symbols[i]!;
+    table.symbols.push(symbol);
+    table.extras.push(symbol < 16 ? 0 : best!.steps[i]! - (symbol === 18 ? 11 : 3));
+  }
+  return table;
 }
 
 interface Codes {
@@ -376,8 +415,10 @@ function chooseCodes(h: Histogram): Codes {
     const used = distance.filter((l) => l > 0).length;
     if (used === 0) distance[0] = distance[1] = 1;
     else if (used === 1) distance[distance[0] === 0 ? 0 : 1] = 1;
+    const symbols = symbolBits(h, literal, distance);
+    if (3 + MIN_TABLE_BITS + symbols >= best.bits) continue;
     const table = buildTable(literal, distance);
-    const bits = 3 + table.bits + symbolBits(h, literal, distance);
+    const bits = 3 + table.bits + symbols;
     if (bits < best.bits) best = { literal, distance, table, bits };
   }
   return best;
@@ -424,9 +465,13 @@ function extraBits(p: Parse): number {
   let bits = 0;
   for (let i = 0; i < p.length.length; i++) {
     const l = p.length[i]!;
-    if (l > 0) bits += LENGTH_EXTRA[l]! + DISTANCE_EXTRA[distanceSymbol(p.value[i]!)]!;
+    if (l > 0) bits += LENGTH_EXTRA[l]! + DISTANCE_EXTRA[DISTANCE_SYMBOL[p.value[i]!]!]!;
   }
   return bits;
+}
+
+function sameCounts(a: Histogram, b: Histogram): boolean {
+  return a.literal.every((n, i) => n === b.literal[i]) && a.distance.every((n, i) => n === b.distance[i]);
 }
 
 /** Small deterministic generator: equal input has to give equal output. */
@@ -449,10 +494,18 @@ function optimizeBlock(data: Uint8Array, from: number, to: number, matches: Matc
   let lastBits = -1;
   let restarts = 0;
   let bestCounts!: Histogram;
+  let last: { counts: Histogram; codes: Codes } | undefined;
+  const space: ParseSpace = {
+    cost: new Float64Array(to - from + 1),
+    viaLength: new Uint16Array(to - from + 1),
+    viaDistance: new Uint16Array(to - from + 1),
+  };
   for (let i = 0; i < iterations; i++) {
-    const p = parse(data, from, to, matches, costs);
+    const p = parse(data, from, to, matches, costs, space);
     const h = count(p);
-    const codes = chooseCodes(h);
+    // A settled parse uses every symbol as often as the one before it.
+    const codes = last !== undefined && sameCounts(last.counts, h) ? last.codes : chooseCodes(h);
+    last = { counts: h, codes };
     const bits = codes.bits + extraBits(p);
     if (best === undefined || bits < best.bits) {
       best = { parse: p, codes, bits };
@@ -602,14 +655,14 @@ function writeBlock(out: BitWriter, block: Block, last: boolean): void {
     if (l === 0) continue;
     out.write(l - LENGTH_BASE[l]!, LENGTH_EXTRA[l]!);
     const d = p.value[i]!;
-    const s = distanceSymbol(d);
+    const s = DISTANCE_SYMBOL[d]!;
     out.write(distance[s]!, codes.distance[s]!);
     out.write(d - DISTANCE_BASE[s]!, DISTANCE_EXTRA[s]!);
   }
   out.write(literal[END_OF_BLOCK]!, literalLengths[END_OF_BLOCK]!);
 }
 
-/** `data` as a zlib stream. Roughly 25 ms for a 16×16 sprite, 100 ms for 64×64. */
+/** `data` as a zlib stream. Tens of milliseconds for a sprite, seconds for a 256×256 texture. */
 export function zlibOptimal(data: Uint8Array, iterations = 30): Uint8Array {
   const matches = findMatches(data);
   const whole = optimizeBlock(data, 0, data.length, matches, iterations);

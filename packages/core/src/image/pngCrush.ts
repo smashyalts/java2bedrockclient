@@ -1,3 +1,4 @@
+import { fastHash } from "../util/hash.js";
 import { zlibOptimal } from "./deflateOptimal.js";
 import { decodePng, pngChunk, readPngHeader, assemblePng, type RgbaImage } from "./png.js";
 
@@ -24,8 +25,10 @@ import { decodePng, pngChunk, readPngHeader, assemblePng, type RgbaImage } from 
 /** zlib-format compressor, e.g. libdeflate-wasm's `zlib`; levels 1–12. */
 export type ZlibCompressor = (data: Uint8Array, level: number) => Uint8Array;
 
+/** Lowest oxipng level at which callers run the search on images of any size, not `quick`. */
+export const FULL_CRUSH_LEVEL = 4;
 /** Above this many pixels only the candidates that usually win are tried. */
-const FULL_SEARCH_PIXELS = 256 * 256;
+export const FULL_SEARCH_PIXELS = 256 * 256;
 /** Beyond this the search gains about 0.1% over oxipng for seconds per file. */
 const MAX_PIXELS = 512 * 512;
 /** Up to this size the search takes milliseconds. */
@@ -39,7 +42,7 @@ const FINALISTS = 6;
 /** Instead of a level: our own slow deflate (deflateOptimal.ts). */
 const OPTIMAL = -1;
 /** Finalists that also get the slow deflate; more of them add under 0.2%. */
-const DEEP_FINALISTS = 2;
+const DEEP_FINALISTS = 3;
 
 interface Layout {
   colorType: number;
@@ -53,6 +56,7 @@ interface Layout {
 }
 
 type Filter = 0 | 1 | 2 | 3 | 4 | "sum" | "entropy";
+const FILTER_TYPES = [0, 1, 2, 3, 4];
 const ALL_FILTERS: readonly Filter[] = [0, 1, 2, 4, "sum", "entropy"];
 const COMMON_FILTERS: readonly Filter[] = [0, "sum"];
 
@@ -103,19 +107,21 @@ function encodeSheet(image: RgbaImage, zlib: ZlibCompressor): Uint8Array {
   const found = [...layouts(image, false)];
   const indexed = found.filter((l) => l.colorType === 3);
   return smallestInZip(
-    (indexed.length > 0 ? indexed : found).map((layout) => encode(image, layout, 0, zlib, FINAL_LEVEL)),
+    (indexed.length > 0 ? indexed : found).map((layout) =>
+      encode(image, layout, filterRows(layout, image.height, 0), zlib, FINAL_LEVEL),
+    ),
     zlib,
   );
 }
 
-function encode(image: RgbaImage, layout: Layout, filter: Filter, zlib: ZlibCompressor, level: number): Uint8Array {
+/** `raw` is the layout's scanlines with their filter bytes. */
+function encode(image: RgbaImage, layout: Layout, raw: Uint8Array, zlib: ZlibCompressor, level: number): Uint8Array {
   const ihdr = new Uint8Array(13);
   const view = new DataView(ihdr.buffer);
   view.setUint32(0, image.width);
   view.setUint32(4, image.height);
   ihdr[8] = layout.depth;
   ihdr[9] = layout.colorType;
-  const raw = applyFilter(layout, image.height, filter);
   return assemblePng([
     pngChunk("IHDR", ihdr),
     ...layout.chunks,
@@ -127,18 +133,24 @@ function encode(image: RgbaImage, layout: Layout, filter: Filter, zlib: ZlibComp
 /** `deep` runs the best encodings of images up to 256² through our slow deflate as well. */
 export function crushImage(image: RgbaImage, zlib: ZlibCompressor, deep = false): Uint8Array {
   const full = image.width * image.height <= FULL_SEARCH_PIXELS;
-  let finalists: { layout: Layout; filter: Filter; size: number }[] = [];
+  let finalists: { layout: Layout; raw: Uint8Array; size: number }[] = [];
+  // On small palettes several orders and filters come out the same.
+  const seen = new Set<string>();
   for (const layout of layouts(image, full)) {
+    const palette = layout.chunks.map(fastHash).join();
+    const planes = FILTER_TYPES.map((type) => filterRows(layout, image.height, type));
     for (const filter of full ? ALL_FILTERS : COMMON_FILTERS) {
-      const size = zippedSize(encode(image, layout, filter, zlib, RANK_LEVEL), zlib);
-      finalists.push({ layout, filter, size });
+      const raw = typeof filter === "number" ? planes[filter]! : pickRows(planes, layout.rowBytes + 1, filter);
+      const key = `${layout.colorType} ${layout.depth} ${palette} ${fastHash(raw)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      finalists.push({ layout, raw, size: zippedSize(encode(image, layout, raw, zlib, RANK_LEVEL), zlib) });
     }
-    // Filtered rows are rebuilt for the finalists; only layouts stay in memory.
     finalists = finalists.sort((a, b) => a.size - b.size).slice(0, FINALISTS);
   }
   const encoded = finalists
     .map((f) => {
-      const png = encode(image, f.layout, f.filter, zlib, FINAL_LEVEL);
+      const png = encode(image, f.layout, f.raw, zlib, FINAL_LEVEL);
       return { ...f, png, size: zippedSize(png, zlib) };
     })
     .sort((a, b) => a.size - b.size);
@@ -146,7 +158,7 @@ export function crushImage(image: RgbaImage, zlib: ZlibCompressor, deep = false)
   const small = image.width * image.height <= QUICK_PIXELS;
   const slow = encoded
     .slice(0, small ? DEEP_FINALISTS : 1)
-    .map(({ layout, filter }) => encode(image, layout, filter, zlib, OPTIMAL));
+    .map(({ layout, raw }) => encode(image, layout, raw, zlib, OPTIMAL));
   return smallestInZip([encoded[0]!.png, ...slow], zlib);
 }
 
@@ -270,43 +282,49 @@ function neighbourOrder(pixels: Uint32Array, width: number, colours: number[]): 
   return chain.map((i) => colours[i]!);
 }
 
-/** Scanlines with their filter bytes; "sum" and "entropy" pick a filter per row. */
-function applyFilter(layout: Layout, height: number, filter: Filter): Uint8Array {
+/** Scanlines with their filter bytes, every row under the same filter type. */
+function filterRows(layout: Layout, height: number, type: number): Uint8Array {
   const { rows, rowBytes, bpp } = layout;
   const out = new Uint8Array((rowBytes + 1) * height);
-  const choices = typeof filter === "number" ? [filter] : [0, 1, 2, 3, 4];
-  const row = new Uint8Array(rowBytes);
+  for (let y = 0, i = 0, o = 0; y < height; y++) {
+    out[o++] = type;
+    for (let x = 0; x < rowBytes; x++, i++) {
+      const left = x >= bpp ? rows[i - bpp]! : 0;
+      const up = y > 0 ? rows[i - rowBytes]! : 0;
+      const predicted =
+        type === 0 ? 0
+        : type === 1 ? left
+        : type === 2 ? up
+        : type === 3 ? (left + up) >> 1
+        : paeth(left, up, x >= bpp && y > 0 ? rows[i - rowBytes - bpp]! : 0);
+      out[o++] = rows[i]! - predicted;
+    }
+  }
+  return out;
+}
+
+/** The best filter type per row: smallest sum of absolute values, or smallest entropy. */
+function pickRows(planes: Uint8Array[], stride: number, by: "sum" | "entropy"): Uint8Array {
+  const out = new Uint8Array(planes[0]!.length);
   const histogram = new Uint32Array(256);
-  for (let y = 0; y < height; y++) {
-    const at = y * rowBytes;
+  for (let at = 0; at < out.length; at += stride) {
+    let best = planes[0]!;
     let bestScore = Infinity;
-    for (const type of choices) {
-      for (let x = 0; x < rowBytes; x++) {
-        const left = x >= bpp ? rows[at + x - bpp]! : 0;
-        const up = y > 0 ? rows[at + x - rowBytes]! : 0;
-        const upLeft = x >= bpp && y > 0 ? rows[at + x - rowBytes - bpp]! : 0;
-        const predicted =
-          type === 0 ? 0
-          : type === 1 ? left
-          : type === 2 ? up
-          : type === 3 ? (left + up) >> 1
-          : paeth(left, up, upLeft);
-        row[x] = rows[at + x]! - predicted;
-      }
+    for (const plane of planes) {
       let score = 0;
-      if (filter === "sum") {
-        for (const v of row) score += v < 128 ? v : 256 - v;
-      } else if (filter === "entropy") {
+      if (by === "sum") {
+        for (let i = at + 1; i < at + stride; i++) score += plane[i]! < 128 ? plane[i]! : 256 - plane[i]!;
+      } else {
         histogram.fill(0);
-        for (const v of row) histogram[v]!++;
+        for (let i = at + 1; i < at + stride; i++) histogram[plane[i]!]!++;
         for (const n of histogram) if (n > 0) score -= n * Math.log2(n);
       }
       if (score < bestScore) {
         bestScore = score;
-        out[y * (rowBytes + 1)] = type;
-        out.set(row, y * (rowBytes + 1) + 1);
+        best = plane;
       }
     }
+    out.set(best.subarray(at, at + stride), at);
   }
   return out;
 }
