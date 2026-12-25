@@ -200,3 +200,208 @@ zlib checksum before UPNG decodes it.
    wall-clock unless `buildTime` / `SOURCE_DATE_EPOCH` is set.
 6. **Client testing** is still open: one in-game load of a max-compression
    pack by a tester would close the last untested cell.
+
+## Compact layout, sound recompression, wider PNG search (2026-12-24)
+
+Where the bytes went: a zip stores 76 bytes of headers plus the file name twice
+for every file, none of it compressed. On item-heavy packs that was 19–45% of
+the `.mcpack`. PNG encoding has little left: searching palette orders, colour
+types and filters far beyond oxipng level 4 saves 0.1–1.4% of PNG bytes.
+
+Max compression, before (oxipng level 4, fflate/pako) → after (oxipng level 4 +
+`crushPng`, compact layout, sound recompression, libdeflate 12):
+
+| Pack | Before | After | Δ | Verifier | Reproducible |
+|---|---:|---:|---:|---|---|
+| UltimateRPG | 904,849 | 406,740 | −55.0% | pass | yes |
+| pack_3 | 1,167,412 | 742,641 | −36.4% | pass | yes |
+| resourcepack-66b2dcc | 1,076,459 | 817,365 | −24.1% | pass | yes |
+| Stellarity | 4,372,987 | 3,848,096 | −12.0% | pass | yes |
+| CropAndKettle | 7,423,459 | 7,069,847 | −4.8% | pass | yes |
+
+The web app already used libdeflate, so about 1% of each gain is not new there.
+Most of UltimateRPG's gain is 1,132 unused textures in `textures/items/<folder>`
+that the old sweep mistook for vanilla paths. packitriedtoconvert was only
+checked in default mode (49,601,377 bytes; lossless, reproducible); its
+single-threaded max run takes too long.
+
+| Change | Effect | Proof it is lossless |
+|---|---|---|
+| Compact layout: short names for textures and attachables, geometry / animation / render controller files merged and deduplicated | −3.8% … −33.4% | verifier resolves every reference to the pixels or definition behind it; mappings byte-identical |
+| Ogg Vorbis: Huffman codebooks rebuilt for the file, pages repacked | −1.6% … −7.6% of sound bytes (0% on CropAndKettle, already optimized) | ffmpeg decodes both to identical PCM on ~320 files (`vorbis.mts`); each file is also re-parsed before it is used |
+| `crushPng` after oxipng, images up to 512² | −0.1% … −1.4% of PNG bytes | decoded pixels equal, hidden colours included |
+
+**Not tested in a Bedrock client.** Merged geometry files follow the documented
+format, and vanilla ships merged animation files, but nobody has loaded one of
+these packs in game yet. `compactLayout: false` turns the layout off.
+
+### Java pack optimizer (`optimizeJavaPack`, `java.mts`)
+
+| Pack | Before | After | Δ | `verifyJavaPack` issues |
+|---|---:|---:|---:|---:|
+| resourcepack-66b2dcc | 1,925,441 | 1,302,136 | −32.4% | 0 |
+| packitriedtoconvert | 6,846,546 | 4,842,795 | −29.3% | 0 |
+| pack_3 | 1,224,692 | 913,655 | −25.4% | 0 |
+| UltimateRPG | 3,143,702 | 2,384,504 | −24.1% | 0 |
+| Stellarity | 5,258,402 | 4,468,325 | −15.0% | 0 |
+| CropAndKettle | 7,725,032 | 7,641,457 | −1.1% | 0 |
+
+CropAndKettle's author already optimized its PNGs, JSON and sounds.
+
+## Split animations, size inside the zip (2026-12-24, second pass)
+
+`.mcpack` bytes. "Before" is the section above, at maximum compression;
+packitriedtoconvert had only been measured in default mode.
+
+| Pack | Before (max) | Web default now | Max now | Max Δ |
+|---|---:|---:|---:|---:|
+| packitriedtoconvert | 49,601,377 (default) | 3,606,604 | not run | −92.7% (default) |
+| CropAndKettle | 7,069,847 | 5,745,466 | 5,744,795 | −18.7% |
+| pack_3 | 742,641 | 663,690 | 662,512 | −10.8% |
+| Stellarity | 3,848,096 | 3,735,244 | 3,732,119 | −3.0% |
+| resourcepack-66b2dcc | 817,365 | 807,641 | 804,802 | −1.5% |
+| UltimateRPG | 406,740 | 406,111 | 404,019 | −0.7% |
+
+The web default now beats the old maximum on every pack.
+
+`verify.mts --compact --libdeflate`: all six packs lossless and reproducible,
+mappings unchanged. With `--oxipng` at level 4 the same holds for five;
+packitriedtoconvert was not run at maximum, it takes too long in Node.
+
+| Change | Effect | Check |
+|---|---|---|
+| One part per animated texture instead of an atlas per combination of frames | packitriedtoconvert −90.2%, CropAndKettle −18.4%, others 0 … −2.5% | `splitParts.mts`: 3.3 million faces, same place and pixels |
+| Colour under transparent pixels cleared in model textures (entity materials sample the nearest pixel, alpha-tested ones skip these) | pack_3 −7.3%, others 0 … −0.9% | unit test; an opaque material keeps the bled colour |
+| `crushPng` picks by size inside the zip, and runs at every level on images up to 64² and on mostly blank sheets | new default against old default, PNG bytes: −0.2% … −21% | decoded pixels equal, hidden colours included |
+| Numbers cut to what a 32-bit float holds, similar geometries next to each other | together about −7% on packitriedtoconvert | verifier compares them as 32-bit floats |
+| libdeflate level 12 for every zip, sounds included | −0.2% … −0.8%, under 0.5 s | – |
+
+**Bug fixed on the way:** since 58c0345 (2026-07-31) face UVs were scaled by
+`texture_size`, which garbled every model with an HD texture. Java UVs are
+always 0–16. Baselines from before the fix are kept above as measured.
+
+Measured and left out: blanking unused texels (nothing left after the UV fix),
+UVs in 16 units (bigger), 3-character name tag, cube key and face order, faces
+that are fully transparent, zopfli on text (≤ 0.08%), stored IDAT, merged files
+over 4 MB (0.56%, costs phone memory), other colours for the icon ring (±0.5%).
+
+Would need a test in a Bedrock client first: textures at the pack root,
+`uv_anim` sheets for interpolated frames, leaving out translations equal to
+en_US. They are switches now, see the next section.
+
+## Own deflate, switches to test in game (2026-12-24, third pass)
+
+### `zlibOptimal` (maximum compression only)
+
+Size of the IDAT streams of a sample of each pack's textures against libdeflate
+level 12, and milliseconds per texture. Every stream was inflated and compared.
+
+| Raw size | Pack | zopfli, 60 iterations | `zlibOptimal`, 30 iterations |
+|---|---|---:|---:|
+| under 1.2 KB | UltimateRPG | −1.50%, 18 ms | −2.23%, 23 ms |
+| under 1.2 KB | resourcepack-66b2dcc | −0.97%, 19 ms | −1.77%, 29 ms |
+| under 1.2 KB | Stellarity | −2.29%, 75 ms | −2.38%, 36 ms |
+| 1.2–5 KB | pack_3 | −0.83%, 162 ms | −1.63%, 97 ms |
+| over 5 KB | pack_3 | −0.73%, 577 ms | −0.97%, 577 ms |
+| over 5 KB | Stellarity | −1.13%, 587 ms | −1.37%, 467 ms |
+
+In `crushPng` the two best encodings of images up to 64² go through it, and the
+best one up to 256². `.mcpack` bytes at maximum compression:
+
+| Pack | Before | Now | Δ |
+|---|---:|---:|---:|
+| UltimateRPG | 404,019 | 400,974 | −0.75% |
+| pack_3 | 662,512 | 658,749 | −0.57% |
+| resourcepack-66b2dcc | 804,802 | 802,279 | −0.31% |
+| Stellarity | 3,732,119 | 3,724,577 | −0.20% |
+| CropAndKettle | 5,744,795 | 5,740,409 | −0.08% |
+
+It takes `crushPng` from about 12 to 95 ms per 16² texture and from 60 to 300 ms
+per 64² one, so the default mode does not use it.
+
+Java pack optimizer, which always uses the full search (`java.mts`, 0 issues):
+
+| Pack | Before | Now | Δ against the original |
+|---|---:|---:|---:|
+| pack_3 | 913,655 | 911,964 | −25.5% |
+| resourcepack-66b2dcc | 1,302,136 | 1,297,328 | −32.6% |
+| UltimateRPG | 2,384,504 | 2,359,951 | −24.9% |
+| Stellarity | 4,468,325 | 4,465,056 | −15.1% |
+| packitriedtoconvert | 4,842,795 | 4,828,457 | −29.5% |
+| CropAndKettle | 7,641,457 | 7,638,612 | −1.1% |
+
+### Switches, off by default
+
+Web default plus the switches, `.mcpack` bytes. **None of the three has been
+tried in a Bedrock client.**
+
+| Pack | Off | `animationSheets` | `rootTextures` | `dropEnglishDuplicates` | All three |
+|---|---:|---:|---:|---:|---:|
+| Stellarity | 3,735,244 | 3,448,525 (−7.7%) | – | 3,672,592 (−1.7%) | 3,380,938 (−9.5%) |
+| packitriedtoconvert | 3,606,604 | 3,324,471 (−7.8%) | – | – | 3,295,489 (−8.6%) |
+| UltimateRPG | 406,111 | – | 388,418 (−4.4%) | – | 388,418 (−4.4%) |
+| CropAndKettle | 5,745,466 | 5,588,831 (−2.7%) | – | 5,731,359 (−0.2%) | 5,564,570 (−3.1%) |
+| resourcepack-66b2dcc | 807,641 | – | – | – | 788,483 (−2.4%) |
+| pack_3 | 663,690 | – | – | – | 656,835 (−1.0%) |
+
+"–" was not measured on its own.
+
+What the client has to do for each:
+
+- `animationSheets`: apply a render controller's `uv_anim` in an attachable.
+  Vanilla does it for entities, with the same `player_animated` material. That
+  material draws back faces, which the default one-sided material does not.
+- `rootTextures`: load a texture path without a folder.
+- `dropEnglishDuplicates`: show the en_US text for a key the player's language
+  lacks. Keys without one of the pack's own namespaces are always kept.
+
+Checks: `splitParts.mts --sheets` compares 3.3 million faces, same place and
+pixels; `verify.mts` with all three on is lossless for all six packs, five of
+them at maximum compression.
+
+## Review pass (2026-12-25)
+
+Losslessness fixes, each with a test:
+
+- The draw order of overlapping faces in one plane now survives splitting an
+  animated model. Three crossbows and a greatsword in packitriedtoconvert were
+  affected. The parts are drawn in an order that follows the overlaps, compared
+  after rotation and rescaling, so all 603 models stay split; it costs 32 bytes.
+  Checked on the emitted geometry against 1,200 random models with rotated
+  elements (none reversed; before, about a fifth of the split ones were).
+- `maxAnimationFrames: 1` no longer loses the animated parts of 3D items.
+- The Java optimizer keeps files whose names differ only in case, and of two
+  entries with one name the last, which is the one Java's `ZipFile` returns.
+
+Speed, CPU time per texture for `crushPng` with the slow deflate (average of a
+sample from the packs, old and new code run side by side):
+
+| Texture | Before | Now |
+|---|---:|---:|
+| 16² | 82 ms | 51 ms |
+| 32² | 174 ms | 137 ms |
+| 64² | 344 ms | 256 ms |
+| 128² | 891 ms | 483 ms |
+| 256² | 4066 ms | 3174 ms |
+
+It skips candidates with the same bytes as an earlier one (38% of them), and the
+deflate itself does the same work with fewer allocations. Part of the time saved
+goes into a third finalist for the slow deflate. `.mcpack` bytes at maximum
+compression: pack_3 658,718, UltimateRPG 400,813, resourcepack-66b2dcc 802,214,
+Stellarity 3,724,494, CropAndKettle 5,740,192.
+
+Unzipping small entries in one step instead of as a stream cuts the CPU time to
+read a pack of many small files by half or more (UltimateRPG 265 → 47 ms,
+resourcepack-66b2dcc 156 → 46 ms), with the same bytes out.
+
+In the browser, a texture that runs into the time limit keeps oxipng's result, and
+when workers cannot start at all the pass gives up at once (23 s → 0.8 s on
+pack_3). Tried in Chrome with replies held back, libdeflate blocked and the
+worker file missing.
+
+Checks: `verify.mts` with web defaults and `java.mts --fast` on all six packs;
+`verify.mts` at maximum compression on all six (packitriedtoconvert, 3,584,302
+bytes, just before the last change to the draw order);
+`splitParts.mts --sheets` on all six. No differences. Reading as the Java
+optimizer does gives what Java's `ZipFile` gives on 300 random zips with
+duplicate and case-variant names.

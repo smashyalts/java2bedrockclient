@@ -581,34 +581,25 @@ export function pngChunk(type: string, data: Uint8Array): Uint8Array {
  */
 export function encodeIndexedPng(image: RgbaImage): Uint8Array | undefined {
   const { width, height, data } = image;
-  // Count colours a run at a time: atlases are mostly long runs of one
-  // transparent colour, and a Map update per pixel dominated the encode.
-  const seen = new Map<number, number>();
+  // Skip runs of one colour: atlases are mostly long transparent runs, and a
+  // Set lookup per pixel dominated the encode.
+  const seen = new Set<number>();
   let runKey = -1;
-  let runLength = 0;
   for (let i = 0; i < data.length; i += 4) {
     const key = ((data[i]! << 24) | (data[i + 1]! << 16) | (data[i + 2]! << 8) | data[i + 3]!) >>> 0;
-    if (key === runKey) {
-      runLength++;
-      continue;
-    }
-    if (runLength > 0) seen.set(runKey, (seen.get(runKey) ?? 0) + runLength);
-    if (!seen.has(key) && seen.size >= 256) return undefined;
+    if (key === runKey) continue;
     runKey = key;
-    runLength = 1;
+    seen.add(key);
+    if (seen.size > 256) return undefined;
   }
-  if (runLength > 0) seen.set(runKey, (seen.get(runKey) ?? 0) + runLength);
-  // Sort: transparent entries first (shortest tRNS chunk), then by frequency
-  // descending — frequently-used colors get lower indices which slightly
-  // improves deflate compression of the indexed scanline data.
-  const palette = [...seen.entries()].sort((a, b) => {
-    const aAlpha = a[0] & 0xff;
-    const bAlpha = b[0] & 0xff;
-    if (aAlpha === 255 && bAlpha === 255) return b[1] - a[1]; // both opaque: by frequency
-    if (aAlpha === 255) return 1; // a opaque, b transparent → b first
-    if (bAlpha === 255) return -1; // a transparent, b opaque → a first
-    return b[1] - a[1]; // both transparent: by frequency
-  }).map((e) => e[0]);
+  // Translucent entries first (shortest tRNS chunk), then by colour value, so
+  // similar shades get neighbouring indices. Measured on real packs this beats
+  // the previous most-frequent-first order on most textures.
+  const palette = [...seen].sort((a, b) => {
+    const aOpaque = (a & 0xff) === 255 ? 1 : 0;
+    const bOpaque = (b & 0xff) === 255 ? 1 : 0;
+    return aOpaque - bOpaque || a - b;
+  });
   const indexOf = new Map<number, number>();
   palette.forEach((c, i) => indexOf.set(c, i));
 
@@ -718,7 +709,7 @@ export function encodeGrayscalePng(image: RgbaImage): Uint8Array | undefined {
 }
 
 /** Prefix the PNG signature and concatenate chunks into one buffer. */
-function assemblePng(chunks: Uint8Array[]): Uint8Array {
+export function assemblePng(chunks: Uint8Array[]): Uint8Array {
   const signature = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const all = [signature, ...chunks];
   const total = all.reduce((n, c) => n + c.length, 0);
@@ -832,6 +823,21 @@ export function alphaBleed(image: RgbaImage): void {
       data[i + 1] = data[n + 1]!;
       data[i + 2] = data[n + 2]!;
     }
+  }
+}
+
+/**
+ * Settle the colour under fully transparent pixels of a texture that a model
+ * samples. Bedrock's entity materials sample the nearest pixel, never a blend
+ * of neighbours, and the alpha-tested and alpha-blended ones do not draw a
+ * transparent pixel, so its colour is cleared: up to a quarter of the PNG.
+ * Any other material could show it, so there it is bled as for icons.
+ */
+export function settleModelTexture(image: RgbaImage, material: string): void {
+  if (!/alphatest|alphablend/.test(material)) return alphaBleed(image);
+  const { data } = image;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) data[i] = data[i + 1] = data[i + 2] = 0;
   }
 }
 

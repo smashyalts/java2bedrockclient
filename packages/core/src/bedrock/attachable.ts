@@ -1,3 +1,16 @@
+/**
+ * Which display animation plays, by where the item is worn. Written out in full
+ * instead of through pre_animation variables: every attachable is a small file
+ * compressed on its own, and this repeats inside it.
+ */
+const ANIMATE_BY_SLOT = [
+  { thirdperson_main_hand: "c.item_slot=='main_hand'&&!c.is_first_person" },
+  { thirdperson_off_hand: "c.item_slot=='off_hand'&&!c.is_first_person" },
+  { firstperson_main_hand: "c.item_slot=='main_hand'&&c.is_first_person" },
+  { firstperson_off_hand: "c.item_slot=='off_hand'&&c.is_first_person" },
+  { head: "c.item_slot=='head'" },
+];
+
 /** Builds a Bedrock attachable definition for a held/worn custom item. */
 export function buildItemAttachable(options: {
   /** e.g. "geyser_custom:ruby_sword" — must match the mapping's bedrock_identifier. */
@@ -11,9 +24,15 @@ export function buildItemAttachable(options: {
   animations: Record<string, string>;
   /** Extra texture shortname → path entries (flipbook frames). */
   extraTextures?: Record<string, string>;
-  /** Custom render controller id (flipbook); defaults to the vanilla item controller. */
-  renderController?: string;
+  /** Extra geometry shortname → identifier entries (animated parts). */
+  extraGeometry?: Record<string, string>;
+  /** Extra material shortname → material entries (animated parts). */
+  extraMaterials?: Record<string, string>;
+  /** Custom render controller ids (flipbook); defaults to the vanilla item controller. */
+  renderControllers?: string[];
 }): object {
+  // Only the vanilla controller reads the enchanted entries.
+  const vanillaController = options.renderControllers === undefined;
   return {
     format_version: "1.10.0",
     "minecraft:attachable": {
@@ -21,32 +40,42 @@ export function buildItemAttachable(options: {
         identifier: options.identifier,
         materials: {
           default: options.material,
-          enchanted: options.material,
+          ...(vanillaController ? { enchanted: options.material } : {}),
+          ...(options.extraMaterials ?? {}),
         },
         textures: {
           default: options.texture,
-          enchanted: "textures/misc/enchanted_item_glint",
+          ...(vanillaController ? { enchanted: "textures/misc/enchanted_item_glint" } : {}),
           ...(options.extraTextures ?? {}),
         },
         geometry: {
           default: options.geometry,
+          ...(options.extraGeometry ?? {}),
         },
         scripts: {
-          pre_animation: [
-            "v.main_hand = c.item_slot == 'main_hand';",
-            "v.off_hand = c.item_slot == 'off_hand';",
-            "v.head = c.item_slot == 'head';",
-          ],
-          animate: [
-            { thirdperson_main_hand: "v.main_hand && !c.is_first_person" },
-            { thirdperson_off_hand: "v.off_hand && !c.is_first_person" },
-            { firstperson_main_hand: "v.main_hand && c.is_first_person" },
-            { firstperson_off_hand: "v.off_hand && c.is_first_person" },
-            { head: "v.head" },
-          ],
+          animate: ANIMATE_BY_SLOT,
         },
         animations: options.animations,
-        render_controllers: [options.renderController ?? "controller.render.item_default"],
+        render_controllers: options.renderControllers ?? ["controller.render.item_default"],
+      },
+    },
+  };
+}
+
+export interface RenderControllerFile {
+  format_version: string;
+  render_controllers: Record<string, object>;
+}
+
+/** Render controller drawing one geometry with one fixed texture. */
+export function buildStaticRenderController(id: string, geometryShortname: string, textureShortname: string): RenderControllerFile {
+  return {
+    format_version: "1.10.0",
+    render_controllers: {
+      [id]: {
+        geometry: `Geometry.${geometryShortname}`,
+        materials: [{ "*": "Material.default" }],
+        textures: [`Texture.${textureShortname}`],
       },
     },
   };
@@ -64,7 +93,9 @@ export function buildFlipbookRenderController(options: {
   frameShortnames: string[];
   /** Frames per second (Java frametime is in ticks: fps = 20 / frametime). */
   fps: number;
-}): object {
+  /** Geometry shortname this controller draws. */
+  geometryShortname?: string;
+}): RenderControllerFile {
   const count = options.frameShortnames.length;
   return {
     format_version: "1.10.0",
@@ -75,11 +106,50 @@ export function buildFlipbookRenderController(options: {
             "Array.frames": options.frameShortnames.map((n) => `Texture.${n}`),
           },
         },
-        geometry: "Geometry.default",
+        geometry: `Geometry.${options.geometryShortname ?? "default"}`,
         materials: [{ "*": "Material.default" }],
         textures: [
           `Array.frames[math.mod(math.floor(q.life_time * ${options.fps}), ${count})]`,
         ],
+      },
+    },
+  };
+}
+
+/** Vanilla's alpha-tested material that also applies a render controller's uv_anim. */
+export const UV_ANIM_MATERIAL = "player_animated";
+
+/**
+ * Render controller showing one cell at a time of a sheet that holds every
+ * frame, left to right and top to bottom. The geometry's UVs span one cell;
+ * the client multiplies them by `scale` and then adds `offset`.
+ */
+export function buildSheetRenderController(options: {
+  id: string;
+  geometryShortname: string;
+  materialShortname: string;
+  textureShortname: string;
+  frames: number;
+  fps: number;
+  columns: number;
+  rows: number;
+}): RenderControllerFile {
+  const { frames, fps, columns, rows } = options;
+  const frame = `math.mod(math.floor(q.life_time * ${fps}), ${frames})`;
+  return {
+    format_version: "1.10.0",
+    render_controllers: {
+      [options.id]: {
+        geometry: `Geometry.${options.geometryShortname}`,
+        materials: [{ "*": `Material.${options.materialShortname}` }],
+        textures: [`Texture.${options.textureShortname}`],
+        uv_anim: {
+          offset: [
+            columns === 1 ? "0.0" : `math.mod(${frame}, ${columns}) / ${columns}`,
+            columns === 1 ? `${frame} / ${rows}` : `math.floor(${frame} / ${columns}) / ${rows}`,
+          ],
+          scale: [`1.0 / ${columns}`, `1.0 / ${rows}`],
+        },
       },
     },
   };
@@ -192,20 +262,11 @@ export function buildBowPullAttachable(options: {
         },
         scripts: {
           pre_animation: [
-            "v.main_hand = c.item_slot == 'main_hand';",
-            "v.off_hand = c.item_slot == 'off_hand';",
-            "v.head = c.item_slot == 'head';",
             // Draw progress in Java's post-scale [0,1] domain. The query is 0
             // when the item isn't being used, and grows while it's drawn.
             `v.charge_amount = q.main_hand_item_use_duration * ${chargeMultiplier.toFixed(4)};`,
           ],
-          animate: [
-            { thirdperson_main_hand: "v.main_hand && !c.is_first_person" },
-            { thirdperson_off_hand: "v.off_hand && !c.is_first_person" },
-            { firstperson_main_hand: "v.main_hand && c.is_first_person" },
-            { firstperson_off_hand: "v.off_hand && c.is_first_person" },
-            { head: "v.head" },
-          ],
+          animate: ANIMATE_BY_SLOT,
         },
         animations: options.animations,
         render_controllers: [options.renderController],

@@ -72,10 +72,41 @@ export interface ConvertOptions {
    */
   maxAnimationFrames: number;
   /**
+   * Draw each animated texture of a 3D item as its own part (default true), so
+   * a frame ships that texture alone. False stitches the whole model into one
+   * atlas per frame, which looks the same and can be ten times larger.
+   */
+  splitAnimatedTextures: boolean;
+  /**
+   * Untested in a Bedrock client (default false): keep all frames of an
+   * animated 3D item's texture on one sheet and move the UVs over it, instead
+   * of one file per frame. Uses vanilla's `player_animated` material, which is
+   * alpha-tested like the default one but also draws back faces.
+   */
+  animationSheets: boolean;
+  /**
+   * Untested in a Bedrock client (default false): put generated textures in the
+   * pack's root folder instead of `textures/`. Needs compactLayout.
+   */
+  rootTextures: boolean;
+  /**
+   * Untested in a Bedrock client (default false): leave out translations that
+   * equal the English one, relying on the client falling back to en_US for a
+   * key the player's language lacks. Needs optimizePack.
+   */
+  dropEnglishDuplicates: boolean;
+  /**
    * Lossless output optimization (default true): minify pack JSON and merge
    * byte-identical generated textures. Never changes what the client renders.
    */
   optimizePack: boolean;
+  /**
+   * Compact pack layout (default false; the web app and API turn it on): short
+   * generated file names, and geometry / animation / render controller files
+   * merged. Same content for the client, much less zip overhead. Off keeps one
+   * readable file per item, for debugging. Needs optimizePack.
+   */
+  compactLayout: boolean;
   /**
    * Opt-in zopfli recompression of large PNGs (default false). Squeezes ~12%
    * more off big textures but is very slow (single-threaded wasm, ~0.7s per
@@ -159,7 +190,12 @@ export const DEFAULT_OPTIONS: Omit<ConvertOptions, "packName"> = {
   furnitureItems: [],
   furnitureTransforms: {},
   maxAnimationFrames: 0,
+  splitAnimatedTextures: true,
+  animationSheets: false,
+  rootTextures: false,
+  dropEnglishDuplicates: false,
   optimizePack: true,
+  compactLayout: false,
   maxCompression: false,
 };
 

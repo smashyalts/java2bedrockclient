@@ -1,4 +1,4 @@
-import { Gunzip, Inflate, Unzlib } from "fflate";
+import { Gunzip, Inflate, inflateSync, Unzlib } from "fflate";
 
 /**
  * Bounded decompression. A deflate stream can expand ~1032:1 (20 MB of zeros
@@ -66,6 +66,29 @@ function runStream(make: () => StreamLike, data: Uint8Array, maxBytes: number, w
 /** Inflate a raw deflate stream (ZIP method 8), refusing output over `maxBytes`. */
 export function inflateRawBounded(data: Uint8Array, maxBytes: number, what: string): Uint8Array {
   return runStream(() => new Inflate() as unknown as StreamLike, data, maxBytes, what);
+}
+
+/** Longest input for {@link inflateRawExact}: it can cost 1032 output bytes per input byte before it gives up. */
+export const MAX_EXACT_INPUT = 64 * 1024;
+
+/**
+ * Inflate a short raw deflate stream that should give exactly `size` bytes, or
+ * undefined when it does not or is damaged. Only for up to
+ * {@link MAX_EXACT_INPUT} bytes of input.
+ *
+ * The streaming inflater allocates 128 KB or more per stream, which for the
+ * thousands of tiny files in a pack costs more than inflating them. This one
+ * writes into a buffer of the promised size and never allocates beyond it.
+ */
+export function inflateRawExact(data: Uint8Array, size: number): Uint8Array | undefined {
+  if (data.length > MAX_EXACT_INPUT || size > data.length * 1032) return undefined;
+  try {
+    // One spare byte tells output that is too long from output that fits.
+    const out = inflateSync(data, { out: new Uint8Array(size + 1) });
+    return out.length === size ? out : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Gunzip a gzip stream, refusing output over `maxBytes`. */

@@ -2,9 +2,15 @@ import type { ConversionContext, PendingGeometry, PipelineStage } from "../conte
 import { buildAtlas } from "../../image/atlas.js";
 import { buildGeometry } from "../../bedrock/geometry.js";
 import { buildDisplayAnimations } from "../../bedrock/animations.js";
-import { buildFlipbookRenderController, buildItemAttachable } from "../../bedrock/attachable.js";
+import {
+  buildFlipbookRenderController,
+  buildItemAttachable,
+  buildSheetRenderController,
+  buildStaticRenderController,
+  UV_ANIM_MATERIAL,
+} from "../../bedrock/attachable.js";
 import { parseLenientJson } from "../../java/json.js";
-import { alphaBleed, decodeCached, decodePng, type RgbaImage } from "../../image/png.js";
+import { alphaBleed, blit, createImage, crop, settleModelTexture, decodeCached, decodePng, type RgbaImage } from "../../image/png.js";
 import { createEncodeQueue, type EncodeJob } from "../../image/encodeQueue.js";
 import { timeOp } from "../../report/timings.js";
 import { renderModelIcon } from "../../image/modelRender.js";
@@ -236,9 +242,306 @@ const MAX_MCMA_FRAMES = 4096;
  * writes is found by the identifier inside it, so those get {@link fitFilePath}
  * at the write instead of dragging the name down to their longer templates.
  *
- * `_f1999` covers the hard timeline cap (2000 slots, index 0..1999).
+ * Every part of a split model has up to 2000 frames of its own, so the frame
+ * number can run to five digits.
  */
-const ATLAS_TEXTURE_RESERVED = "textures/geyser_custom/atlases/_f1999.png".length;
+const ATLAS_TEXTURE_RESERVED = "textures/geyser_custom/atlases/_f99999.png".length;
+
+/** One separately drawn part of a model: a geometry, its texture frames and their clock. */
+interface BakedPart {
+  /** Textures drawn by this part. */
+  ids: Set<string>;
+  /** Atlas of the first frame; every frame has the same layout. */
+  atlas: ReturnType<typeof buildAtlas>;
+  /** Texture path per timeline slot (repeats when a frame is held, or when all slots are on one sheet). */
+  framePaths: string[];
+  /** Set when the slots are cells of one sheet instead of separate files. */
+  sheet?: SheetGrid;
+  /** Slots the full animation needs, before maxAnimationFrames. */
+  fullSlots: number;
+  fps: number;
+}
+
+interface SheetGrid {
+  columns: number;
+  rows: number;
+}
+
+/** Largest animation sheet per side; every device Bedrock runs on takes this. */
+const MAX_SHEET_DIM = 2048;
+
+/**
+ * Grid for a sheet of `count` cells, or undefined when it would be too big.
+ * As few columns as fit: a frame then sits right below the one before it, close
+ * enough for deflate to find the repeat.
+ */
+function sheetGrid(count: number, width: number, height: number): SheetGrid | undefined {
+  for (let columns = 1; columns * width <= MAX_SHEET_DIM; columns *= 2) {
+    const rows = Math.ceil(count / columns);
+    if (rows * height <= MAX_SHEET_DIM) return { columns, rows };
+  }
+  return undefined;
+}
+
+/**
+ * Bake the texture frames for one part of a model: stitch its textures into an
+ * atlas per timeline slot, writing each distinct atlas once.
+ *
+ * Tick-accurate timeline: textures may have different frametimes and frame
+ * counts (multi-strip items). The timeline runs on the gcd of all frametimes,
+ * and each texture picks its frame by real time, so every strip plays at its
+ * own correct speed.
+ */
+async function bakePart(
+  ctx: ConversionContext,
+  textures: Map<string, LoadedTexture>,
+  nextPath: () => string,
+  atlasCache: Map<string, string>,
+  enqueue: (job: EncodeJob) => Promise<void>,
+): Promise<BakedPart> {
+  const animated = [...textures.values()].filter((t) => t.frames.length > 1);
+  const unit = animated.length > 0 ? animated.map((t) => t.frametime).reduce(gcd) : 1;
+  // LCM, not max: with a 6-tick and an 8-tick strip, a max of 8 makes the
+  // 6-tick one restart mid-cycle every time the timeline wraps, so it visibly
+  // rewinds. The LCM is the first tick where every strip is simultaneously back
+  // at frame 0, which is the only seamless loop point.
+  const durationTicks = Math.max(
+    1,
+    animated.map((t) => t.frames.length * t.frametime).reduce(lcm, 1),
+  );
+  const fullSlots = Math.ceil(durationTicks / unit);
+  // 0 = unlimited (keep the full animation, default) — but never more than a
+  // hard safety ceiling: the loop below bakes one RGBA atlas per timeline slot,
+  // so a crafted mcmeta (huge frame counts / frame times) could otherwise ask
+  // for an unbounded number of images. 2000 slots is far beyond real packs.
+  const HARD_TIMELINE_CAP = 2000;
+  const frameCap =
+    ctx.options.maxAnimationFrames > 0
+      ? Math.min(Math.max(1, Math.floor(ctx.options.maxAnimationFrames)), HARD_TIMELINE_CAP)
+      : Math.min(fullSlots, HARD_TIMELINE_CAP);
+  const timelineFrames = Math.max(1, Math.min(fullSlots, frameCap));
+  // fps for the render controller; compensates when the timeline is subsampled.
+  const fps = (timelineFrames * 20) / durationTicks;
+
+  const store = async (image: RgbaImage): Promise<string> => {
+    // Key on the dimensions too: two atlases can hold identical bytes at
+    // different shapes (a 2x8 and a 4x4 of the same flat colour), and the
+    // geometry is emitted with its own texture_width/height — reusing the other
+    // shape's PNG would make every UV sample the wrong region.
+    const hash = timeOp("atlas.hash", () => `${image.width}x${image.height}:${fastHash(image.data)}`);
+    let path = atlasCache.get(hash);
+    if (path === undefined) {
+      path = nextPath();
+      await enqueue({ path: path + ".png", image });
+      atlasCache.set(hash, path);
+    }
+    return path;
+  };
+
+  const framePaths: string[] = [];
+  let atlas!: ReturnType<typeof buildAtlas>;
+  // Two-level dedup, cheapest first:
+  //  1. selection key (which source frame each texture sits on) — a perfect
+  //     within-part key, so timeline slots that resolve to the same selection
+  //     skip the stitch + alpha-bleed + encode entirely;
+  //  2. content hash of the stitched pixels — catches distinct selections that
+  //     still render identical atlases (repeated/interpolated source frames)
+  //     and duplicates across models, skipping the encode.
+  const selectionCache = new Map<string, string>();
+  // With animationSheets the slots become cells of one image, repeats included.
+  const wantsSheet =
+    ctx.options.animationSheets && timelineFrames > 1 && ctx.options.attachableMaterial.includes("alphatest");
+  let grid: SheetGrid | undefined;
+  let sheet: RgbaImage | undefined;
+  const cellOf = new Map<string, number>();
+  const cellAt = (slot: number): [number, number] => [
+    (slot % grid!.columns) * atlas.image.width,
+    Math.floor(slot / grid!.columns) * atlas.image.height,
+  ];
+  for (let f = 0; f < timelineFrames; f++) {
+    // Real time (ticks) this timeline slot represents.
+    const ticks = (f * durationTicks) / timelineFrames;
+    // Same insertion order every frame → identical atlas placements.
+    const frameImages = new Map<string, RgbaImage>();
+    const selection: string[] = [];
+    for (const [id, tex] of textures) {
+      const idx = Math.floor(ticks / tex.frametime) % tex.frames.length;
+      frameImages.set(id, tex.frames[idx]!);
+      selection.push(`${id}:${idx}`);
+    }
+    const selKey = selection.join("|");
+    const drawn = cellOf.get(selKey);
+    if (sheet !== undefined && drawn !== undefined) {
+      blit(sheet, crop(sheet, ...cellAt(drawn), atlas.image.width, atlas.image.height), ...cellAt(f));
+      continue;
+    }
+    const bySelection = f === 0 ? undefined : selectionCache.get(selKey);
+    if (bySelection !== undefined) {
+      framePaths.push(bySelection);
+      continue;
+    }
+
+    const frameAtlas = buildAtlas(frameImages);
+    settleModelTexture(frameAtlas.image, ctx.options.attachableMaterial);
+    if (f === 0) {
+      atlas = frameAtlas;
+      if (wantsSheet) grid = sheetGrid(timelineFrames, atlas.image.width, atlas.image.height);
+      if (grid !== undefined) sheet = createImage(grid.columns * atlas.image.width, grid.rows * atlas.image.height);
+    }
+    if (sheet !== undefined) {
+      blit(sheet, frameAtlas.image, ...cellAt(f));
+      cellOf.set(selKey, f);
+      continue;
+    }
+
+    const path = await store(frameAtlas.image);
+    selectionCache.set(selKey, path);
+    framePaths.push(path);
+  }
+  if (sheet !== undefined) framePaths.push(...new Array<string>(timelineFrames).fill(await store(sheet)));
+  return { ids: new Set(textures.keys()), atlas, framePaths, sheet: grid, fullSlots, fps };
+}
+
+/**
+ * Split a model's textures into separately drawn parts: everything that never
+ * changes in one (or a few, see below), and each animated texture in its own.
+ * Stitching them together instead means shipping the whole atlas again for every
+ * frame, and with two strips of different lengths for every combination of their
+ * frames. The parts are drawn in the order returned.
+ *
+ * Materials that blend are drawn in face order, so those models stay whole.
+ * So does everything when the animation is cut to one frame: nothing moves, and
+ * an item without render controllers only draws its first part.
+ */
+function splitParts(
+  ctx: ConversionContext,
+  loaded: Map<string, LoadedTexture>,
+  resolved: PendingGeometry["resolved"],
+): Map<string, LoadedTexture>[] {
+  const isAnimated = (t: LoadedTexture): boolean => t.frames.length > 1;
+  const { splitAnimatedTextures, maxAnimationFrames, attachableMaterial } = ctx.options;
+  const oneFrame = maxAnimationFrames > 0 && maxAnimationFrames < 2;
+  if (!splitAnimatedTextures || oneFrame || /blend/i.test(attachableMaterial)) return [loaded];
+  const still = new Set([...loaded].filter(([, t]) => !isAnimated(t)).map(([id]) => id));
+  const moving = new Set([...loaded.keys()].filter((id) => !still.has(id)));
+  if (moving.size === 0) return [loaded];
+
+  // Where two faces overlap in one plane the one drawn last shows, and that has
+  // to stay the one that comes last in the model. So a texture waits until all
+  // that lie below it are in an earlier part, or in the same one.
+  const below = new Map<string, Set<string>>([...loaded.keys()].map((id) => [id, new Set()]));
+  for (const [under, over] of overlappingTextures(resolved, /one_sided/i.test(attachableMaterial))) {
+    if (loaded.has(under)) below.get(over)?.add(under);
+  }
+  const waits = (id: string, together?: Set<string>): boolean =>
+    [...below.get(id)!].some((under) => (still.has(under) || moving.has(under)) && !together?.has(under));
+  const parts: string[][] = [];
+  while (still.size + moving.size > 0) {
+    const before = parts.length;
+    // As many still textures as possible share a part.
+    const batch = new Set(still);
+    for (let size = -1; size !== batch.size; ) {
+      size = batch.size;
+      for (const id of batch) if (waits(id, batch)) batch.delete(id);
+    }
+    if (batch.size > 0) parts.push([...batch]);
+    for (const id of batch) still.delete(id);
+    // Then every animated one that can go, so that the next batch is large too.
+    for (let id; (id = [...moving].find((m) => !waits(m, new Set([m])))) !== undefined; ) {
+      parts.push([id]);
+      moving.delete(id);
+    }
+    if (parts.length === before) return [loaded]; // each lies on the other somewhere
+  }
+  return parts.map((ids) => new Map(ids.map((id) => [id, loaded.get(id)!])));
+}
+
+/**
+ * Pairs of textures [below, above] with faces that overlap in one plane, by the
+ * order the whole model draws them. The client picks the order within a single
+ * element, so there a pair is listed both ways round.
+ */
+function overlappingTextures(resolved: PendingGeometry["resolved"], oneSided: boolean): [string, string][] {
+  interface Face {
+    texture: string;
+    element: number;
+    /** Directions of the two edges, and the corners. */
+    edges: [Vec3, Vec3];
+    corners: Vec3[];
+    plane: number;
+  }
+  const EPSILON = 1e-4;
+  // Rectangles in one plane overlap unless an edge direction of either separates them.
+  const overlap = (x: Face, y: Face): boolean =>
+    Math.abs(x.plane - y.plane) < EPSILON &&
+    [...x.edges, ...y.edges].every((edge) => {
+      const [p, q] = [x, y].map((face) => face.corners.map((corner) => dot(corner, edge))) as [number[], number[]];
+      return Math.min(Math.max(...p), Math.max(...q)) - Math.max(Math.min(...p), Math.min(...q)) > EPSILON;
+    });
+  const pairs: [string, string][] = [];
+  // Faces turned the same way, in drawing order.
+  const groups = new Map<string, Face[]>();
+  for (const [index, element] of (resolved.elements ?? []).entries()) {
+    const place = elementTransform(element);
+    const zero = place([0, 0, 0]);
+    const directions = AXES.map((axis) => {
+      const [x, y, z] = place(axis).map((v, i) => v - zero[i]!) as Vec3;
+      const length = Math.hypot(x, y, z);
+      return [x / length, y / length, z / length] as Vec3;
+    });
+    for (const [side, face] of Object.entries(element.faces ?? {})) {
+      const texture = resolveTextureRef(resolved.textures, face.texture);
+      if (texture === undefined) continue;
+      const axis = side === "east" || side === "west" ? 0 : side === "up" || side === "down" ? 1 : 2;
+      const [a, b] = [0, 1, 2].filter((n) => n !== axis) as [number, number];
+      const far = side === "east" || side === "up" || side === "south";
+      const corners = [0, 1, 2, 3].map((n) => {
+        const corner: Vec3 = [0, 0, 0];
+        corner[axis] = (far ? element.to : element.from)[axis]!;
+        corner[a] = (n & 1 ? element.to : element.from)[a]!;
+        corner[b] = (n & 2 ? element.to : element.from)[b]!;
+        return place(corner);
+      });
+      let normal = directions[axis]!.map((v) => (far ? v : -v)) as Vec3;
+      // A one-sided material does not draw a face seen from behind; any other
+      // draws both, so there the two directions of a plane count as one.
+      if (!oneSided && normal.find((v) => Math.abs(v) > EPSILON)! < 0) normal = normal.map((v) => -v) as Vec3;
+      const later: Face = { texture, element: index, edges: [directions[a]!, directions[b]!], corners, plane: dot(normal, corners[0]!) };
+      const key = normal.map((v) => Math.round(v * 1000) + 0).join();
+      const group = groups.get(key) ?? [];
+      groups.set(key, group);
+      for (const earlier of group) {
+        if (earlier.texture === texture || !overlap(earlier, later)) continue;
+        pairs.push([earlier.texture, texture]);
+        if (earlier.element === index) pairs.push([texture, earlier.texture]);
+      }
+      group.push(later);
+    }
+  }
+  return pairs;
+}
+
+type Vec3 = [number, number, number];
+const AXES: Vec3[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/** Where a point of an element ends up: its rotation, and the stretch of `rescale`. */
+function elementTransform({ rotation }: JavaElement): (point: Vec3) => Vec3 {
+  if (!rotation?.angle || !Number.isFinite(rotation.angle)) return (point) => point;
+  const { origin, axis, angle, rescale } = rotation;
+  const turned = { x: 0, y: 1, z: 2 }[axis];
+  const [a, b] = [(turned + 1) % 3, (turned + 2) % 3] as [number, number];
+  const radians = (angle * Math.PI) / 180;
+  const scale = rescale === true ? 1 / Math.cos(radians) : 1;
+  const [sin, cos] = [Math.sin(radians) * scale, Math.cos(radians) * scale];
+  return (point) => {
+    const out: Vec3 = [...point];
+    const [u, v] = [point[a]! - origin[a]!, point[b]! - origin[b]!];
+    out[a] = origin[a]! + u * cos - v * sin;
+    out[b] = origin[b]! + u * sin + v * cos;
+    return out;
+  };
+}
 
 /** Attachable file for a bedrock identifier; Bedrock reads the id inside, so the name only has to be unique. */
 function attachablePath(identifier: string): string {
@@ -339,37 +642,9 @@ async function convertModel(
     }
   }
 
-  // 3. Flipbook timeline: Bedrock attachables have no native texture
-  // animation, so we bake one atlas per timeline frame and cycle them with a
-  // render controller (time-indexed texture array). Static models get one atlas.
-  // Tick-accurate timeline: textures may have different frametimes and frame
-  // counts (multi-strip items). The timeline runs on the gcd of all
-  // frametimes for the duration of the LONGEST cycle; each texture picks its
-  // frame by real time, so every strip plays at its own correct speed.
-  const animated = [...loaded.values()].filter((t) => t.frames.length > 1);
-  const unit = animated.length > 0 ? animated.map((t) => t.frametime).reduce(gcd) : 1;
-  // LCM, not max: with a 6-tick and an 8-tick strip, a max of 8 makes the
-  // 6-tick one restart mid-cycle every time the timeline wraps, so it visibly
-  // rewinds. The LCM is the first tick where every strip is simultaneously back
-  // at frame 0, which is the only seamless loop point.
-  const durationTicks = Math.max(
-    1,
-    animated.map((t) => t.frames.length * t.frametime).reduce(lcm, 1),
-  );
-  const fullSlots = Math.ceil(durationTicks / unit);
-  // 0 = unlimited (keep the full animation, default) — but never more than a
-  // hard safety ceiling: the loop below bakes one RGBA atlas per timeline slot,
-  // so a crafted mcmeta (huge frame counts / frame times) could otherwise ask
-  // for an unbounded number of images. 2000 slots is far beyond real packs.
-  const HARD_TIMELINE_CAP = 2000;
-  const frameCap =
-    ctx.options.maxAnimationFrames > 0
-      ? Math.min(Math.max(1, Math.floor(ctx.options.maxAnimationFrames)), HARD_TIMELINE_CAP)
-      : Math.min(fullSlots, HARD_TIMELINE_CAP);
-  const timelineFrames = Math.max(1, Math.min(fullSlots, frameCap));
-  const maxSourceFrames = fullSlots; // for the subsample report note
-  // fps for the render controller; compensates when the timeline is subsampled.
-  const fps = (timelineFrames * 20) / durationTicks;
+  // 3. Texture frames: Bedrock attachables have no native texture animation, so
+  // we write one texture per frame and cycle them with a render controller
+  // (time-indexed texture array).
 
   // Name every generated file after the model, short enough that its atlas
   // texture path stays under the Bedrock limit. The registry makes the name
@@ -378,88 +653,50 @@ async function convertModel(
   // atlas, animation and icon while both mappings point at the survivor (R-04).
   const name = uniqueGeneratedName(ctx.generatedNames, "model", modelId, ATLAS_TEXTURE_RESERVED);
 
-  const framePaths: string[] = [];
-  let atlas!: ReturnType<typeof buildAtlas>;
-  let atlasDownscale: ReturnType<typeof buildAtlas>["downscaled"];
-  // Two-level dedup, cheapest first:
-  //  1. selection key (which source frame each texture sits on) — a perfect
-  //     within-model key, so consecutive timeline slots that resolve to the
-  //     same selection skip the stitch + alpha-bleed + encode entirely;
-  //  2. content hash of the stitched pixels — catches distinct selections that
-  //     still render identical atlases (repeated/interpolated source frames)
-  //     and duplicates across models, skipping the encode.
-  const selectionCache = new Map<string, string>();
-  for (let f = 0; f < timelineFrames; f++) {
-    // Real time (ticks) this timeline slot represents.
-    const ticks = (f * durationTicks) / timelineFrames;
-    // Same insertion order every frame → identical atlas placements.
-    const frameImages = new Map<string, RgbaImage>();
-    const selection: string[] = [];
-    for (const [id, tex] of loaded) {
-      const idx = Math.floor(ticks / tex.frametime) % tex.frames.length;
-      frameImages.set(id, tex.frames[idx]!);
-      selection.push(`${id}:${idx}`);
-    }
-    const selKey = selection.join("|");
-    const bySelection = f === 0 ? undefined : selectionCache.get(selKey);
-    if (bySelection !== undefined) {
-      framePaths.push(bySelection);
-      continue;
-    }
-
-    const frameAtlas = buildAtlas(frameImages);
-    alphaBleed(frameAtlas.image);
-    if (f === 0) {
-      atlas = frameAtlas;
-      atlasDownscale = frameAtlas.downscaled;
-    }
-
-    // Key on the dimensions too: two atlases can hold identical bytes at
-    // different shapes (a 2x8 and a 4x4 of the same flat colour), and the
-    // geometry is emitted with its own texture_width/height — reusing the other
-    // shape's PNG would make every UV sample the wrong region.
-    const hash = timeOp(
-      "atlas.hash",
-      () => `${frameAtlas.image.width}x${frameAtlas.image.height}:${fastHash(frameAtlas.image.data)}`,
-    );
-    const byContent = atlasCache.get(hash);
-    if (byContent !== undefined) {
-      selectionCache.set(selKey, byContent);
-      framePaths.push(byContent);
-    } else {
-      const path =
-        f === 0 ? `textures/geyser_custom/atlases/${name}` : `textures/geyser_custom/atlases/${name}_f${f}`;
-      await enqueue({ path: path + ".png", image: frameAtlas.image });
-      atlasCache.set(hash, path);
-      selectionCache.set(selKey, path);
-      framePaths.push(path);
-    }
+  let written = 0;
+  const nextPath = (): string => {
+    const n = written++;
+    return `textures/geyser_custom/atlases/${name}${n === 0 ? "" : `_f${n}`}`;
+  };
+  const parts: BakedPart[] = [];
+  for (const textures of splitParts(ctx, loaded, resolved)) {
+    parts.push(await bakePart(ctx, textures, nextPath, atlasCache, enqueue));
   }
-  const atlasPath = framePaths[0]!;
+  const atlasDownscale = parts.find((p) => p.atlas.downscaled !== undefined)?.atlas;
+  const atlasPath = parts[0]!.framePaths[0]!;
   const images = new Map<string, RgbaImage>([...loaded].map(([id, t]) => [id, t.frames[0]!]));
 
   // 4. Geometry.
   const geometryId = `geometry.geyser_custom.${name}`;
-  const faceTexture = (element: JavaElement, faceName: JavaFaceName) => {
+  const facePlacement = (part: BakedPart) => (element: JavaElement, faceName: JavaFaceName) => {
     const face = element.faces?.[faceName];
     if (face === undefined) return undefined;
     const id = resolveTextureRef(resolved.textures, face.texture);
-    return id !== undefined ? atlas.placements.get(id) : undefined;
+    return id !== undefined && part.ids.has(id) ? part.atlas.placements.get(id) : undefined;
   };
   // Crossbows render backward on Bedrock (its native crossbow hold aims the
   // item bone opposite to the Java model), so re-aim their geometry 180°.
   const flipFacing = groupBaseItem(ctx, group) === "minecraft:crossbow";
-  const geo = timeOp("geometry.build", () =>
-    buildGeometry(
-      geometryId,
-      elements,
-      faceTexture,
-      { width: atlas.image.width, height: atlas.image.height },
-      { flipFacing },
+  // Part 0 is the attachable's default geometry; the rest are `a1`, `a2`, ...
+  const partGeometryIds = parts.map((_, i) => (i === 0 ? geometryId : `${geometryId}.a${i}`));
+  const geos = timeOp("geometry.build", () =>
+    parts.map((part, i) =>
+      buildGeometry(
+        partGeometryIds[i]!,
+        elements,
+        facePlacement(part),
+        { width: part.atlas.image.width, height: part.atlas.image.height },
+        { flipFacing, dropEmptyCubes: parts.length > 1 },
+      ),
     ),
   );
+  const usedUvRotation = geos.some((g) => g.usedUvRotation);
+  const geometryFile = {
+    format_version: (geos.find((g) => g.usedUvRotation) ?? geos[0]!).geometry.format_version,
+    "minecraft:geometry": geos.flatMap((g) => g.geometry["minecraft:geometry"]),
+  };
   timeOp("json.write", () =>
-    ctx.bedrock.writeJson(fitFilePath("models/entity/geyser_custom/", name, ".geo.json"), geo.geometry),
+    ctx.bedrock.writeJson(fitFilePath("models/entity/geyser_custom/", name, ".geo.json"), geometryFile),
   );
 
   // 5. Display-transform animations. Back cosmetics (HMCCosmetics backpacks —
@@ -489,20 +726,56 @@ async function convertModel(
     );
   }
 
-  // 6. Flipbook render controller when animated (shared by all attachables).
-  let renderController: string | undefined;
+  // 6. Render controllers when animated (shared by all attachables): one per
+  // part, each drawing its own geometry with its own texture frames.
+  const isAnimated = parts.some((p) => p.framePaths.length > 1);
+  let renderControllers: string[] | undefined;
   let extraTextures: Record<string, string> | undefined;
-  if (timelineFrames > 1) {
-    renderController = `controller.render.gc_${name}`;
+  let extraGeometry: Record<string, string> | undefined;
+  const extraMaterials = parts.some((p) => p.sheet !== undefined) ? { anim: UV_ANIM_MATERIAL } : undefined;
+  if (isAnimated) {
+    renderControllers = [];
     extraTextures = {};
-    const shortnames = ["default"];
-    for (let f = 1; f < timelineFrames; f++) {
-      extraTextures[`frame${f}`] = framePaths[f]!;
-      shortnames.push(`frame${f}`);
+    extraGeometry = {};
+    const shortnameOf = new Map<string, string>([[atlasPath, "default"]]);
+    const controllers: Record<string, unknown> = {};
+    for (const [i, part] of parts.entries()) {
+      const shortnames = part.framePaths.map((path) => {
+        let shortname = shortnameOf.get(path);
+        if (shortname === undefined) {
+          shortname = `frame${shortnameOf.size}`;
+          shortnameOf.set(path, shortname);
+          extraTextures![shortname] = path;
+        }
+        return shortname;
+      });
+      const id = `controller.render.gc_${name}${i === 0 ? "" : `.a${i}`}`;
+      if (i > 0) extraGeometry[`a${i}`] = partGeometryIds[i]!;
+      renderControllers.push(id);
+      const file =
+        part.sheet !== undefined
+          ? buildSheetRenderController({
+              id,
+              geometryShortname: i === 0 ? "default" : `a${i}`,
+              materialShortname: "anim",
+              textureShortname: shortnames[0]!,
+              frames: shortnames.length,
+              fps: part.fps,
+              ...part.sheet,
+            })
+        : shortnames.length > 1
+          ? buildFlipbookRenderController({
+              id,
+              frameShortnames: shortnames,
+              fps: part.fps,
+              geometryShortname: i === 0 ? "default" : `a${i}`,
+            })
+          : buildStaticRenderController(id, i === 0 ? "default" : `a${i}`, shortnames[0]!);
+      Object.assign(controllers, file.render_controllers);
     }
     ctx.bedrock.writeJson(
       fitFilePath("render_controllers/geyser_custom/", name, ".render_controllers.json"),
-      buildFlipbookRenderController({ id: renderController, frameShortnames: shortnames, fps }),
+      { format_version: "1.10.0", render_controllers: controllers },
     );
   }
 
@@ -597,7 +870,9 @@ async function convertModel(
         geometry: geometryId,
         animations: anims.refs,
         extraTextures,
-        renderController,
+        extraGeometry,
+        extraMaterials,
+        renderControllers,
       }),
     );
   }
@@ -609,27 +884,29 @@ async function convertModel(
     ...[...attachableIds].map(attachablePath),
   ];
   if (atlasDownscale !== undefined) {
+    const { factor, originalWidth, originalHeight } = atlasDownscale.downscaled!;
     outputs.push(
-      `atlas downscaled ×${atlasDownscale.factor.toFixed(3)} (${atlasDownscale.originalWidth}x${atlasDownscale.originalHeight} → ${atlas.image.width}x${atlas.image.height}) to fit Bedrock's 4096px limit`,
+      `atlas downscaled ×${factor.toFixed(3)} (${originalWidth}x${originalHeight} → ${atlasDownscale.image.width}x${atlasDownscale.image.height}) to fit Bedrock's 4096px limit`,
     );
   }
-  if (timelineFrames > 1) {
-    const note =
-      timelineFrames < maxSourceFrames
-        ? ` (subsampled from ${maxSourceFrames} source frames)`
-        : "";
-    if (timelineFrames < maxSourceFrames) {
-      ctx.report.approximated("items-3d", modelId, `animation subsampled to ${timelineFrames} of ${maxSourceFrames} source frames`, [
-        ...outputs,
-        `animated: ${timelineFrames} frames @ ${fps.toFixed(1)} fps via render controller${note}`,
-      ]);
+  if (isAnimated) {
+    const animated = parts.filter((p) => p.framePaths.length > 1);
+    const notes = animated.map((p) => {
+      const cut = p.framePaths.length < p.fullSlots ? ` (subsampled from ${p.fullSlots} source frames)` : "";
+      return `animated: ${p.framePaths.length} frames @ ${p.fps.toFixed(1)} fps via render controller${cut}`;
+    });
+    const worst = animated.find((p) => p.framePaths.length < p.fullSlots);
+    if (worst !== undefined) {
+      ctx.report.approximated(
+        "items-3d",
+        modelId,
+        `animation subsampled to ${worst.framePaths.length} of ${worst.fullSlots} source frames`,
+        [...outputs, ...notes],
+      );
     } else {
-      ctx.report.converted("items-3d", modelId, [
-        ...outputs,
-        `animated: ${timelineFrames} frames @ ${fps.toFixed(1)} fps via render controller${note}`,
-      ]);
+      ctx.report.converted("items-3d", modelId, [...outputs, ...notes]);
     }
-  } else if (geo.usedUvRotation || atlasDownscale !== undefined) {
+  } else if (usedUvRotation || atlasDownscale !== undefined) {
     const reason =
       atlasDownscale !== undefined
         ? "atlas textures downscaled to fit Bedrock's 4096px limit — model renders at reduced texture resolution"

@@ -1,6 +1,12 @@
 /// <reference lib="webworker" />
-import { expose } from "comlink";
-import { convertPack, type ConvertOptions, type ConvertResult } from "@geyser-converter/core";
+import { expose, transfer } from "comlink";
+import {
+  convertPack,
+  optimizeJavaPack,
+  type ConvertOptions,
+  type ConvertResult,
+  type OptimizeJavaResult,
+} from "@geyser-converter/core";
 import { init as initLibdeflate, deflate as libdeflateDeflate } from "libdeflate-wasm";
 import wasmUrl from "libdeflate-wasm/libdeflate.wasm?url";
 import { createEncodePool } from "./encodePool.js";
@@ -20,6 +26,26 @@ export interface WorkerApi {
     /** oxipng effort level (4–6) for the max-compression pass. */
     oxipngLevel?: number,
   ): Promise<ConvertResult & { hintCount?: number }>;
+  /** Losslessly shrink a Java resource pack; the output is still a Java pack. */
+  optimizeJava(
+    zipBytes: Uint8Array,
+    onProgress: (stage: string, done: number, total: number) => void,
+  ): Promise<OptimizeJavaResult>;
+}
+
+/**
+ * Raw DEFLATE via libdeflate-wasm: measured ~8% smaller and ~5x faster than
+ * fflate level 9 on JSON/text; 64 KB wasm, single-threaded, no special headers
+ * (GitHub Pages compatible). Undefined when it cannot start; core then falls
+ * back to fflate.
+ */
+async function loadZipDeflater(): Promise<typeof libdeflateDeflate | undefined> {
+  try {
+    await initLibdeflate(wasmUrl);
+    return libdeflateDeflate;
+  } catch {
+    return undefined;
+  }
 }
 
 const api: WorkerApi = {
@@ -55,15 +81,8 @@ const api: WorkerApi = {
     options = { ...options, pngEncoder: encodePool };
     if (pool !== undefined) options = { ...options, recompressor: pool };
 
-    // Raw DEFLATE via libdeflate-wasm: measured ~8% smaller and ~5x faster than
-    // fflate level 9 on JSON/text; 64 KB wasm, single-threaded, no special
-    // headers (GitHub Pages compatible). Falls back to fflate on init failure.
-    try {
-      await initLibdeflate(wasmUrl);
-      options = { ...options, zipDeflater: libdeflateDeflate };
-    } catch {
-      // keep core's fflate path
-    }
+    const zipDeflater = await loadZipDeflater();
+    if (zipDeflater !== undefined) options = { ...options, zipDeflater };
     try {
       const result = await convertPack(zipBytes, options, (stage, done, total) => {
         onProgress(stage, done, total);
@@ -73,6 +92,21 @@ const api: WorkerApi = {
     } finally {
       pool?.dispose();
       encodePool.dispose();
+    }
+  },
+
+  async optimizeJava(zipBytes, onProgress) {
+    onProgress("opening pack", 0, 1);
+    const pool = createZopfliPool(poolSize(), 4);
+    try {
+      const result = await optimizeJavaPack(zipBytes, {
+        recompressor: pool,
+        zipDeflater: await loadZipDeflater(),
+        onProgress: (stage, done, total) => onProgress(stage, done, total),
+      });
+      return transfer(result, [result.zip.buffer]);
+    } finally {
+      pool.dispose();
     }
   },
 };

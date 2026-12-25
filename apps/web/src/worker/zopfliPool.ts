@@ -1,18 +1,39 @@
-import type { PngRecompressor } from "@geyser-converter/core";
+import { FULL_CRUSH_LEVEL, FULL_SEARCH_PIXELS, type PngRecompressor } from "@geyser-converter/core";
 
 interface Reply {
   id: number;
   result: Uint8Array | undefined;
+  /** Smaller already, with the final reply still to come. */
+  partial?: boolean;
 }
 
 /** Per-file zopfli budget. Some browsers never initialize the zopfli wasm, so
- *  a job can hang forever; if one exceeds this we drop it (keep the original)
- *  and recycle the worker, guaranteeing the pass completes. A real recompress
- *  of a ≤4MB texture finishes in a couple of seconds, so this is generous. */
-const JOB_TIMEOUT_MS = 12000;
+ *  a job can hang forever; if one exceeds this we drop it (keep the partial
+ *  result or the original) and recycle the worker, guaranteeing the pass
+ *  completes. Ordinary textures take well under a second. */
+const JOB_TIMEOUT_MS = 12_000;
+/**
+ * Added for the images that take longest: a 2048×2048 glyph sheet, and from
+ * FULL_CRUSH_LEVEL on a 256×256 texture, the largest that gets our own slow
+ * deflate. Either can take 5 s on a fast CPU.
+ */
+const LARGE_TIMEOUT_MS = 40_000;
+
+function timeoutFor(png: Uint8Array, level: number): number {
+  if (png.length < 24) return JOB_TIMEOUT_MS;
+  const ihdr = new DataView(png.buffer, png.byteOffset + 16, 8);
+  const pixels = ihdr.getUint32(0) * ihdr.getUint32(4);
+  const largest = level >= FULL_CRUSH_LEVEL && pixels <= FULL_SEARCH_PIXELS ? FULL_SEARCH_PIXELS : 2048 ** 2;
+  return JOB_TIMEOUT_MS + LARGE_TIMEOUT_MS * Math.min(pixels / largest, 1);
+}
+
+/** Workers that failed, perhaps before they got a job and anyone listened. */
+const dead = new WeakSet<Worker>();
 
 function spawn(): Worker {
-  return new Worker(new URL("./zopfli.worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./zopfli.worker.ts", import.meta.url), { type: "module" });
+  worker.addEventListener("error", () => dead.add(worker));
+  return worker;
 }
 
 /**
@@ -37,6 +58,14 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
    */
   const timers = new Set<ReturnType<typeof setTimeout>>();
   let disposed = false;
+  /**
+   * Some browsers cannot start a worker inside a worker. Trying again for every
+   * PNG would take minutes and shrink none, so give up when the first ones all
+   * fail and none has ever replied.
+   */
+  let replied = false;
+  let failures = 0;
+  const broken = (): boolean => !replied && failures >= Math.max(1, size);
 
   return {
     dispose(): void {
@@ -50,7 +79,7 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
     run(pngs, onProgress) {
       return new Promise((resolve) => {
         const results = new Array<Uint8Array | undefined>(pngs.length);
-        if (pngs.length === 0) {
+        if (pngs.length === 0 || broken()) {
           resolve(results);
           return;
         }
@@ -70,6 +99,7 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
           if (next >= pngs.length) return;
           const id = next++;
           let settled = false;
+          let partial: Uint8Array | undefined;
 
           const cleanup = (): void => {
             clearTimeout(timer);
@@ -88,6 +118,11 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
 
           const onMessage = (e: MessageEvent<Reply>): void => {
             if (e.data.id !== id || settled) return;
+            replied = true;
+            if (e.data.partial === true) {
+              partial = e.data.result;
+              return;
+            }
             settled = true;
             cleanup();
             finish(id, e.data.result);
@@ -101,7 +136,12 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
             if (settled) return;
             settled = true;
             cleanup();
-            finish(id, undefined); // keep the original PNG
+            finish(id, partial);
+            failures++;
+            if (broken()) {
+              while (next < pngs.length) finish(next++, undefined);
+              return;
+            }
             replaceAndContinue();
           };
           worker.addEventListener("error", onError);
@@ -113,15 +153,16 @@ export function createZopfliPool(size: number, level = 4): PngRecompressor & { d
             if (settled || disposed) return;
             settled = true;
             cleanup();
-            finish(id, undefined); // keep the original PNG
+            finish(id, partial);
             replaceAndContinue();
-          }, JOB_TIMEOUT_MS);
+          }, timeoutFor(pngs[id]!, level));
           timers.add(timer);
 
           // Do NOT transfer the input buffer — the VFS still holds it and needs
           // it intact when zopfli returns undefined (no shrink). Structured
           // clone copies it to the worker; the (fresh) result is transferred back.
-          worker.postMessage({ id, bytes: pngs[id], level });
+          if (dead.has(worker)) onError();
+          else worker.postMessage({ id, bytes: pngs[id], level });
         };
 
         workers.forEach((w, slot) => pump(w, slot));
