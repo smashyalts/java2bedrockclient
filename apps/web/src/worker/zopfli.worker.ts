@@ -12,7 +12,7 @@
  * emscripten zopfli whose runtime never fired and hung the pass.
  */
 import optimise from "@jsquash/oxipng/optimise.js";
-import { crushPng, smallestInZip } from "@geyser-converter/core";
+import { crushPng, FULL_CRUSH_LEVEL, smallestInZip } from "@geyser-converter/core";
 import { init as initLibdeflate, zlib } from "libdeflate-wasm";
 import wasmUrl from "libdeflate-wasm/libdeflate.wasm?url";
 
@@ -23,9 +23,6 @@ interface Job {
   level: number;
 }
 
-/** Lowest oxipng level that runs the palette/colour-type search on images of any size. */
-const FULL_CRUSH_LEVEL = 4;
-
 self.onmessage = async (e: MessageEvent<Job>) => {
   const { id, bytes, level } = e.data;
   let best = bytes;
@@ -35,6 +32,8 @@ self.onmessage = async (e: MessageEvent<Job>) => {
     const out = new Uint8Array(
       await optimise(copy.buffer as ArrayBuffer, { level, interlace: false, optimiseAlpha: false }),
     );
+    // Until libdeflate can say which one zips smaller, the smaller file wins.
+    if (out.length < bytes.length) best = out;
     await initLibdeflate(wasmUrl);
     best = smallestInZip([bytes, out], zlib);
   } catch {
