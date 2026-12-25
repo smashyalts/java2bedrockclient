@@ -31,6 +31,7 @@ export function App() {
   const [animationSheets, setAnimationSheets] = useState(false);
   const [rootTextures, setRootTextures] = useState(false);
   const [dropEnglishDuplicates, setDropEnglishDuplicates] = useState(false);
+  const [menuBackgrounds, setMenuBackgrounds] = useState(false);
   const [maxCompression, setMaxCompression] = useState(false);
   const [animate2dHeldItems, setAnimate2dHeldItems] = useState(false);
   const [oxipngLevel, setOxipngLevel] = useState(4);
@@ -81,7 +82,7 @@ export function App() {
             packName,
             packNames: files.map((f) => f.name),
             attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems,
-            animationSheets, rootTextures, dropEnglishDuplicates,
+            animationSheets, rootTextures, dropEnglishDuplicates, menuBackgrounds,
           },
           proxy((stage: string, done: number, total: number) => {
             if (stale()) return;
@@ -100,7 +101,7 @@ export function App() {
         setPhase({ kind: "error", message: err instanceof Error ? err.message : String(err) });
       }
     },
-    [run, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems, animationSheets, rootTextures, dropEnglishDuplicates, oxipngLevel, configZips],
+    [run, attachableMaterial, modernBaseItem, maxAnimationFrames, optimizePack, compactLayout, maxCompression, animate2dHeldItems, animationSheets, rootTextures, dropEnglishDuplicates, menuBackgrounds, oxipngLevel, configZips],
   );
 
   const cancelConversion = useCallback(() => {
@@ -308,6 +309,18 @@ export function App() {
                 frames while the item is held. Bedrock can&apos;t animate item icons, so the inventory
                 picture stays on the first frame, and held items render as a flat card instead of
                 Bedrock&apos;s extruded sprite.
+              </span>
+            </label>
+            <label style={{ ...labelStyle, display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={menuBackgrounds}
+                onChange={(e) => setMenuBackgrounds(e.target.checked)}
+              />
+              <span>
+                <b style={{ color: "var(--text)" }}>Beta: Menu backgrounds</b> — draws custom chest menus made with
+                big font glyphs as full images behind the slots, centred on the chest. Makes the pack larger. Not
+                tested in game yet, so check the pack before you use it.
               </span>
             </label>
           </div>

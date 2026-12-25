@@ -11,6 +11,8 @@
  *         splitAnimatedTextures (default true; "false" stitches a whole atlas per frame)
  *         animationSheets, rootTextures, dropEnglishDuplicates (default false;
  *           smaller packs, but not yet tested in a Bedrock client)
+ *         menuBackgrounds (default false; "true" draws menu glyphs in chest titles as
+ *           images, not yet tested in a Bedrock client either)
  *         optimizePack (default true; "false" disables lossless minify/merge)
  *         compactLayout (default true; "false" keeps one readable file per item)
  *         maxCompression (default false; "true" runs the slow zopfli PNG pass)
@@ -116,7 +118,7 @@ class UploadTooLargeError extends Error {}
 
 const USAGE = `GeyserConverter API
 POST /convert with the Java pack zip (application/zip body, or multipart fields "pack" + optional "config").
-Query params: packName, attachableMaterial, modernBaseItem, maxAnimationFrames, splitAnimatedTextures, animationSheets, rootTextures, dropEnglishDuplicates, optimizePack, compactLayout, maxCompression, animate2dHeldItems.
+Query params: packName, attachableMaterial, modernBaseItem, maxAnimationFrames, splitAnimatedTextures, animationSheets, rootTextures, dropEnglishDuplicates, menuBackgrounds, optimizePack, compactLayout, maxCompression, animate2dHeldItems.
 Returns a zip: <packName>.mcpack + geyser_mappings.json + geyser_blocks.json + report.json (+ display-entity / modelengine files when applicable)
 `;
 
@@ -444,7 +446,7 @@ async function handleConvert(req: http.IncomingMessage, res: http.ServerResponse
   options.compactLayout = compact !== "false" && compact !== "0";
   const split = url.searchParams.get("splitAnimatedTextures");
   if (split !== null) options.splitAnimatedTextures = split !== "false" && split !== "0";
-  for (const name of ["animationSheets", "rootTextures", "dropEnglishDuplicates"] as const) {
+  for (const name of ["animationSheets", "rootTextures", "dropEnglishDuplicates", "menuBackgrounds"] as const) {
     const value = url.searchParams.get(name);
     if (value !== null) options[name] = value === "true" || value === "1";
   }

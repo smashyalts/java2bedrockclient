@@ -2,7 +2,7 @@
 // Converts with the optimizer off (reference) and on, at a pinned build time,
 // verifies the optimized pack loses nothing, and converts once more to check
 // the bytes are reproducible. Exit code 1 on any failure.
-// Usage: node <flags> verify.mts <pack.zip> [--max] [--oxipng [--web-default]] [--compact] [--libdeflate] [--sheets] [--root-textures] [--drop-english]
+// Usage: node <flags> verify.mts <pack.zip> [--max] [--oxipng [--web-default]] [--compact] [--libdeflate] [--sheets] [--root-textures] [--drop-english] [--menus]
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -25,11 +25,12 @@ const rootTextures = args.includes("--root-textures");
 const dropEnglishDuplicates = args.includes("--drop-english");
 // Changes what the converter draws from, not how it is packed, so both sides get it.
 const animationSheets = args.includes("--sheets");
+const menuBackgrounds = args.includes("--menus");
 const options = {
-  packName, animationSheets, optimizePack: true, compactLayout, rootTextures, dropEnglishDuplicates, maxCompression, recompressor, zipDeflater, buildTime,
+  packName, animationSheets, menuBackgrounds, optimizePack: true, compactLayout, rootTextures, dropEnglishDuplicates, maxCompression, recompressor, zipDeflater, buildTime,
 };
 
-const ref = await convertPack(bytes, { packName, animationSheets, optimizePack: false, buildTime });
+const ref = await convertPack(bytes, { packName, animationSheets, menuBackgrounds, optimizePack: false, buildTime });
 const opt = await convertPack(bytes, options);
 const again = await convertPack(bytes, options);
 const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");

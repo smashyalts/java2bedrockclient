@@ -96,6 +96,11 @@ export interface ConvertOptions {
    */
   dropEnglishDuplicates: boolean;
   /**
+   * Beta, untested in a Bedrock client (default false): draw menu-sized glyphs in
+   * chest titles as real images behind the slots, through `ui/chest_screen.json`.
+   */
+  menuBackgrounds: boolean;
+  /**
    * Lossless output optimization (default true): minify pack JSON and merge
    * byte-identical generated textures. Never changes what the client renders.
    */
@@ -194,6 +199,7 @@ export const DEFAULT_OPTIONS: Omit<ConvertOptions, "packName"> = {
   animationSheets: false,
   rootTextures: false,
   dropEnglishDuplicates: false,
+  menuBackgrounds: false,
   optimizePack: true,
   compactLayout: false,
   maxCompression: false,
