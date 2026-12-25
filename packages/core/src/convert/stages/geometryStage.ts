@@ -404,9 +404,10 @@ async function bakePart(
 
 /**
  * Split a model's textures into separately drawn parts: everything that never
- * changes in one (or two, see below), and each animated texture in its own. Stitching them together
- * instead means shipping the whole atlas again for every frame, and with two
- * strips of different lengths for every combination of their frames.
+ * changes in one (or a few, see below), and each animated texture in its own.
+ * Stitching them together instead means shipping the whole atlas again for every
+ * frame, and with two strips of different lengths for every combination of their
+ * frames. The parts are drawn in the order returned.
  *
  * Materials that blend are drawn in face order, so those models stay whole.
  * So does everything when the animation is cut to one frame: nothing moves, and
@@ -421,19 +422,38 @@ function splitParts(
   const { splitAnimatedTextures, maxAnimationFrames, attachableMaterial } = ctx.options;
   const oneFrame = maxAnimationFrames > 0 && maxAnimationFrames < 2;
   if (!splitAnimatedTextures || oneFrame || /blend/i.test(attachableMaterial)) return [loaded];
-  const still = new Map([...loaded].filter(([, t]) => !isAnimated(t)));
-  const moving = [...loaded].filter(([, t]) => isAnimated(t)).map((entry) => new Map([entry]));
-  if (moving.length === 0) return [loaded];
+  const still = new Set([...loaded].filter(([, t]) => !isAnimated(t)).map(([id]) => id));
+  const moving = new Set([...loaded.keys()].filter((id) => !still.has(id)));
+  if (moving.size === 0) return [loaded];
 
   // Where two faces overlap in one plane the one drawn last shows, and that has
-  // to stay the one that comes last in the model. Still textures that lie on
-  // top of an animated one therefore go into a part of their own, drawn last.
-  const pairs = overlappingTextures(resolved, /one_sided/i.test(attachableMaterial));
-  const onTop = new Set(pairs.filter(([below, above]) => !still.has(below) && still.has(above)).map(([, above]) => above));
-  const pick = (top: boolean): Map<string, LoadedTexture> => new Map([...still].filter(([id]) => onTop.has(id) === top));
-  const parts = [pick(false), ...moving, pick(true)].filter((part) => part.size > 0);
-  const partOf = new Map(parts.flatMap((part, i) => [...part.keys()].map((id) => [id, i] as const)));
-  return pairs.some(([below, above]) => partOf.get(below)! > partOf.get(above)!) ? [loaded] : parts;
+  // to stay the one that comes last in the model. So a texture waits until all
+  // that lie below it are in an earlier part, or in the same one.
+  const below = new Map<string, Set<string>>([...loaded.keys()].map((id) => [id, new Set()]));
+  for (const [under, over] of overlappingTextures(resolved, /one_sided/i.test(attachableMaterial))) {
+    if (loaded.has(under)) below.get(over)?.add(under);
+  }
+  const waits = (id: string, together?: Set<string>): boolean =>
+    [...below.get(id)!].some((under) => (still.has(under) || moving.has(under)) && !together?.has(under));
+  const parts: string[][] = [];
+  while (still.size + moving.size > 0) {
+    const before = parts.length;
+    // As many still textures as possible share a part.
+    const batch = new Set(still);
+    for (let size = -1; size !== batch.size; ) {
+      size = batch.size;
+      for (const id of batch) if (waits(id, batch)) batch.delete(id);
+    }
+    if (batch.size > 0) parts.push([...batch]);
+    for (const id of batch) still.delete(id);
+    // Then every animated one that can go, so that the next batch is large too.
+    for (let id; (id = [...moving].find((m) => !waits(m, new Set([m])))) !== undefined; ) {
+      parts.push([id]);
+      moving.delete(id);
+    }
+    if (parts.length === before) return [loaded]; // each lies on the other somewhere
+  }
+  return parts.map((ids) => new Map(ids.map((id) => [id, loaded.get(id)!])));
 }
 
 /**
@@ -445,35 +465,49 @@ function overlappingTextures(resolved: PendingGeometry["resolved"], oneSided: bo
   interface Face {
     texture: string;
     element: number;
+    /** Directions of the two edges, and the corners. */
+    edges: [Vec3, Vec3];
+    corners: Vec3[];
     plane: number;
-    /** Extent along the two other axes. */
-    min: [number, number];
-    max: [number, number];
   }
-  const pairs: [string, string][] = [];
+  const EPSILON = 1e-4;
+  // Rectangles in one plane overlap unless an edge direction of either separates them.
   const overlap = (x: Face, y: Face): boolean =>
-    Math.abs(x.plane - y.plane) < 1e-4 &&
-    [0, 1].every((n) => Math.min(x.max[n]!, y.max[n]!) - Math.max(x.min[n]!, y.min[n]!) > 1e-4);
+    Math.abs(x.plane - y.plane) < EPSILON &&
+    [...x.edges, ...y.edges].every((edge) => {
+      const [p, q] = [x, y].map((face) => face.corners.map((corner) => dot(corner, edge))) as [number[], number[]];
+      return Math.min(Math.max(...p), Math.max(...q)) - Math.max(Math.min(...p), Math.min(...q)) > EPSILON;
+    });
+  const pairs: [string, string][] = [];
   // Faces turned the same way, in drawing order.
   const groups = new Map<string, Face[]>();
   for (const [index, element] of (resolved.elements ?? []).entries()) {
-    const { from, to, rotation } = element;
-    const turn = rotation === undefined || !rotation.angle ? "" : JSON.stringify(rotation);
+    const place = elementTransform(element);
+    const zero = place([0, 0, 0]);
+    const directions = AXES.map((axis) => {
+      const [x, y, z] = place(axis).map((v, i) => v - zero[i]!) as Vec3;
+      const length = Math.hypot(x, y, z);
+      return [x / length, y / length, z / length] as Vec3;
+    });
     for (const [side, face] of Object.entries(element.faces ?? {})) {
       const texture = resolveTextureRef(resolved.textures, face.texture);
       if (texture === undefined) continue;
       const axis = side === "east" || side === "west" ? 0 : side === "up" || side === "down" ? 1 : 2;
       const [a, b] = [0, 1, 2].filter((n) => n !== axis) as [number, number];
       const far = side === "east" || side === "up" || side === "south";
-      const later: Face = {
-        texture,
-        element: index,
-        plane: far ? to[axis]! : from[axis]!,
-        min: [Math.min(from[a]!, to[a]!), Math.min(from[b]!, to[b]!)],
-        max: [Math.max(from[a]!, to[a]!), Math.max(from[b]!, to[b]!)],
-      };
-      // A one-sided material does not draw a face seen from behind.
-      const key = `${oneSided ? side : axis} ${turn}`;
+      const corners = [0, 1, 2, 3].map((n) => {
+        const corner: Vec3 = [0, 0, 0];
+        corner[axis] = (far ? element.to : element.from)[axis]!;
+        corner[a] = (n & 1 ? element.to : element.from)[a]!;
+        corner[b] = (n & 2 ? element.to : element.from)[b]!;
+        return place(corner);
+      });
+      let normal = directions[axis]!.map((v) => (far ? v : -v)) as Vec3;
+      // A one-sided material does not draw a face seen from behind; any other
+      // draws both, so there the two directions of a plane count as one.
+      if (!oneSided && normal.find((v) => Math.abs(v) > EPSILON)! < 0) normal = normal.map((v) => -v) as Vec3;
+      const later: Face = { texture, element: index, edges: [directions[a]!, directions[b]!], corners, plane: dot(normal, corners[0]!) };
+      const key = normal.map((v) => Math.round(v * 1000) + 0).join();
       const group = groups.get(key) ?? [];
       groups.set(key, group);
       for (const earlier of group) {
@@ -485,6 +519,28 @@ function overlappingTextures(resolved: PendingGeometry["resolved"], oneSided: bo
     }
   }
   return pairs;
+}
+
+type Vec3 = [number, number, number];
+const AXES: Vec3[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/** Where a point of an element ends up: its rotation, and the stretch of `rescale`. */
+function elementTransform({ rotation }: JavaElement): (point: Vec3) => Vec3 {
+  if (!rotation?.angle || !Number.isFinite(rotation.angle)) return (point) => point;
+  const { origin, axis, angle, rescale } = rotation;
+  const turned = { x: 0, y: 1, z: 2 }[axis];
+  const [a, b] = [(turned + 1) % 3, (turned + 2) % 3] as [number, number];
+  const radians = (angle * Math.PI) / 180;
+  const scale = rescale === true ? 1 / Math.cos(radians) : 1;
+  const [sin, cos] = [Math.sin(radians) * scale, Math.cos(radians) * scale];
+  return (point) => {
+    const out: Vec3 = [...point];
+    const [u, v] = [point[a]! - origin[a]!, point[b]! - origin[b]!];
+    out[a] = origin[a]! + u * cos - v * sin;
+    out[b] = origin[b]! + u * sin + v * cos;
+    return out;
+  };
 }
 
 /** Attachable file for a bedrock identifier; Bedrock reads the id inside, so the name only has to be unique. */

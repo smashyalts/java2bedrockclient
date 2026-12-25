@@ -241,7 +241,7 @@ describe("flipbook item animation", () => {
         "assets/custom/textures/item/moving.png.mcmeta": JSON.stringify({ animation: { frametime: 2 } }),
       });
     const element = (texture: string, to: number[]) => ({
-      from: [0, 0, 0],
+      from: [0, texture === "#still" ? 1 : 0, 0],
       to,
       faces: { up: { uv: [0, 0, 16, 16], texture } },
     });
@@ -257,8 +257,9 @@ describe("flipbook item animation", () => {
       expect(await parts(elements, { maxAnimationFrames: 1 })).toBe(1);
     });
 
-    it("draws a still face last when it lies on top of an animated one", async () => {
+    it("keeps the draw order of faces that overlap in one plane", async () => {
       const [still, moving] = [element("#still", [8, 4, 8]), element("#moving", [16, 4, 16])];
+      const turned = (e: object, rotation: object) => ({ ...e, rotation: { origin: [8, 4, 8], axis: "y", ...rotation } });
       const order = async (elements: object[]): Promise<string[]> => {
         const out = readZip((await convertPack(pack(elements), { packName: "P", compactLayout: false })).mcpack);
         const read = (prefix: string): any => JSON.parse(out.readText(out.list({ prefix })[0]!)!);
@@ -269,12 +270,20 @@ describe("flipbook item animation", () => {
           const shortname = controllers[id].geometry.replace("Geometry.", "");
           const { bones } = geometries.find((g: any) => g.description.identifier === description.geometry[shortname]);
           const cube = bones.flatMap((b: any) => b.cubes ?? [])[0];
-          return cube.size[0] === 8 ? "still" : "moving";
+          return cube.origin[1] === 1 ? "still" : "moving";
         });
       };
       expect(await order([moving, still])).toEqual(["moving", "still"]);
       expect(await order([still, moving])).toEqual(["still", "moving"]);
       expect(await order([moving, element("#still", [8, 5, 8])])).toEqual(["still", "moving"]); // another height
+      // A turn about the vertical axis leaves the top face in its plane; one about another axis does not.
+      expect(await order([moving, turned(still, { angle: 45 })])).toEqual(["moving", "still"]);
+      expect(await order([moving, turned(still, { angle: 45, axis: "x" })])).toEqual(["still", "moving"]);
+      // Apart as written, overlapping once rescaled.
+      const [left, right] = [element("#moving", [5, 4, 16]), { ...element("#still", [16, 4, 12]), from: [8, 1, 4] }];
+      const wide = { origin: [16, 4, 8], angle: 45 };
+      expect(await order([left, turned(right, wide)])).toEqual(["still", "moving"]);
+      expect(await order([left, turned(right, { ...wide, rescale: true })])).toEqual(["moving", "still"]);
       // Below in one place and on top in another: only the whole model keeps both.
       expect(await parts([moving, still, element("#moving", [4, 4, 4])])).toBe(1);
     });
