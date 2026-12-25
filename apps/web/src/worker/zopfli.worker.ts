@@ -39,6 +39,8 @@ self.onmessage = async (e: MessageEvent<Job>) => {
   } catch {
     // keep the bytes we have
   }
+  // The search below can outlast the pool's time limit; this is what it keeps then.
+  if (best !== bytes) (self as unknown as Worker).postMessage({ id, result: best, partial: true });
   try {
     await initLibdeflate(wasmUrl);
     best = crushPng(best, zlib, level < FULL_CRUSH_LEVEL) ?? best;

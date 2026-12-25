@@ -364,9 +364,11 @@ them at maximum compression.
 Losslessness fixes, each with a test:
 
 - The draw order of overlapping faces in one plane now survives splitting an
-  animated model. Three crossbows in packitriedtoconvert had a still plane drawn
-  before the animated face it lies on. Costs 4 bytes there; the other packs have
-  no such model.
+  animated model. Three crossbows and a greatsword in packitriedtoconvert were
+  affected. The parts are drawn in an order that follows the overlaps, compared
+  after rotation and rescaling, so all 603 models stay split; it costs 32 bytes.
+  Checked on the emitted geometry against 1,200 random models with rotated
+  elements (none reversed; before, about a fifth of the split ones were).
 - `maxAnimationFrames: 1` no longer loses the animated parts of 3D items.
 - The Java optimizer keeps files whose names differ only in case, and of two
   entries with one name the last, which is the one Java's `ZipFile` returns.
@@ -385,12 +387,20 @@ sample from the packs, old and new code run side by side):
 It skips candidates with the same bytes as an earlier one (38% of them), and the
 deflate itself does the same work with fewer allocations. Part of the time saved
 goes into a third finalist for the slow deflate. `.mcpack` bytes at maximum
-compression: pack_3 658,718, UltimateRPG 400,813, resourcepack-66b2dcc 802,214.
+compression: pack_3 658,718, UltimateRPG 400,813, resourcepack-66b2dcc 802,214,
+Stellarity 3,724,494, CropAndKettle 5,740,192.
 
 Unzipping small entries in one step instead of as a stream cuts the CPU time to
 read a pack of many small files by half or more (UltimateRPG 265 → 47 ms,
 resourcepack-66b2dcc 156 → 46 ms), with the same bytes out.
 
+In the browser, a texture that runs into the time limit keeps oxipng's result, and
+when workers cannot start at all the pass gives up at once (23 s → 0.8 s on
+pack_3). Tried in Chrome with replies held back, libdeflate blocked and the
+worker file missing.
+
 Checks: `verify.mts` with web defaults and `java.mts --fast` on all six packs;
-`verify.mts` at maximum compression on pack_3, UltimateRPG and
-resourcepack-66b2dcc; `splitParts.mts --sheets` on all six. No differences.
+`verify.mts` at maximum compression on all but packitriedtoconvert;
+`splitParts.mts --sheets` on all six. No differences. Reading as the Java
+optimizer does gives what Java's `ZipFile` gives on 300 random zips with
+duplicate and case-variant names.
