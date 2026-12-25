@@ -19,6 +19,11 @@ class Unsupported extends Error {}
 /** Longest codeword to produce; every decoder handles this many bits. */
 const MAX_CODE_LENGTH = 24;
 const MAX_PAGE_SEGMENTS = 255;
+/**
+ * Codebook entries of a whole file. Encoders stay well under 100,000, but an
+ * ordered codebook can claim millions in a few bytes of header.
+ */
+const MAX_ENTRIES = 1 << 20;
 
 /** Smaller file that decodes to the same audio, or undefined when there is none. */
 export function optimizeOgg(bytes: Uint8Array): Uint8Array | undefined {
@@ -335,12 +340,13 @@ function readSetup(packet: Uint8Array, channels: number): Setup {
   const list = <T>(count: number, item: () => T): T[] => Array.from({ length: count }, item);
 
   const lengthSpans: Setup["lengthSpans"] = [];
+  let totalEntries = 0;
   const codebooks = list(r.read(8) + 1, () => {
     if (r.read(24) !== 0x564342) throw new Unsupported("bad codebook sync");
     const dimensions = r.read(16);
     const entries = r.read(24);
-    // Each entry takes at least one bit of header, except in an ordered book.
-    if (dimensions === 0 || entries === 0 || entries > 1 << 20) throw new Unsupported("codebook size");
+    totalEntries += entries;
+    if (dimensions === 0 || entries === 0 || totalEntries > MAX_ENTRIES) throw new Unsupported("codebook size");
     const from = r.position;
     const lengths = new Uint8Array(entries);
     if (r.read(1) === 1) {

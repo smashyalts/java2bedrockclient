@@ -1,4 +1,4 @@
-import { DecompressionLimitError, inflateRawBounded } from "./inflate.js";
+import { DecompressionLimitError, inflateRawBounded, inflateRawExact, MAX_EXACT_INPUT } from "./inflate.js";
 import { DEFAULT_LIMITS } from "../policy.js";
 import { safeReportText, sanitizeMemberName } from "./pathSafe.js";
 
@@ -39,7 +39,13 @@ export const MAX_TOTAL_UNCOMPRESSED = DEFAULT_LIMITS.zipArchiveBytes;
 /** Central-directory entry cap (ZIP64 archives can claim billions). */
 const MAX_ZIP_ENTRIES = DEFAULT_LIMITS.zipEntries;
 
-export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): ZipReadResult {
+/**
+ * With `asGame`, entries are picked the way Java's ZipFile finds them: names
+ * are compared exactly, and of several entries with one name the last counts.
+ * Without it, names that differ only in case are one file, first wins, because
+ * the converter's output may be extracted on Windows or macOS.
+ */
+export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget, asGame = false): ZipReadResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const result: ZipReadResult = { entries: [], failed: [] };
 
@@ -92,6 +98,10 @@ export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): 
   const decoder = new TextDecoder("utf-8");
   let ptr = cdirOffset;
   const seen = new Set<string>();
+  /** Cleared by the first entry that does not have its stated size; from then on none is relied on. */
+  const sizes = { honest: true };
+  /** `asGame`: the entry each name stands for, read once all are known. */
+  const chosen = new Map<string, () => void>();
   if (totalEntries > MAX_ZIP_ENTRIES) throw new Error(`zip has too many entries (${totalEntries} > ${MAX_ZIP_ENTRIES})`);
   // Shared decompression budget: a single entry is capped at MAX_ENTRY_SIZE and
   // the whole archive at MAX_TOTAL_UNCOMPRESSED. The allowance is debited
@@ -136,19 +146,26 @@ export function readZipResilient(bytes: Uint8Array, sharedBudget?: ByteBudget): 
     // Case-insensitive duplicate protection (Windows/macOS extractors treat
     // `A.png` and `a.png` as the same file) (R3 F7).
     const seenKey = name.toLowerCase();
-    if (seen.has(seenKey)) continue; // duplicate entry — first wins
+    if (!asGame && seen.has(seenKey)) continue; // duplicate entry — first wins
 
-    try {
-      const data = extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize, budget);
-      seen.add(seenKey);
-      result.entries.push({ name, data });
-    } catch (err) {
-      result.failed.push({
-        name: safeReportText(name, 200),
-        reason: safeReportText(err instanceof Error ? err.message : String(err), 300),
-      });
-    }
+    const extract = (): void => {
+      try {
+        const data = extractEntry(bytes, view, name, localOffset, method, compressedSize, uncompressedSize, budget, sizes);
+        seen.add(seenKey);
+        result.entries.push({ name, data });
+      } catch (err) {
+        result.failed.push({
+          name: safeReportText(name, 200),
+          reason: safeReportText(err instanceof Error ? err.message : String(err), 300),
+        });
+      }
+    };
+    if (!asGame) extract();
+    // The game never finds an entry under a name that had to be cleaned up
+    // (`./a`), so such an entry does not replace one stored as `a`.
+    else if (rawName === name || !chosen.has(name)) chosen.set(name, extract);
   }
+  for (const extract of chosen.values()) extract();
 
   if (result.entries.length === 0) {
     throw new Error("no readable entries in zip");
@@ -200,6 +217,7 @@ function extractEntry(
   compressedSize: number,
   uncompressedSize: number,
   budget: ByteBudget,
+  sizes: { honest: boolean },
 ): Uint8Array {
   if (localOffset < 0 || localOffset + 30 > bytes.length) {
     throw new Error("local header out of bounds");
@@ -217,8 +235,8 @@ function extractEntry(
   }
   // The uncompressed-size field is a favourite corruption target (Oraxen sets
   // 0xFFFFFFFF everywhere, which makes size-trusting extractors allocate 4 GB).
-  // We never allocate from it — the bounded inflate stops the moment the real
-  // output passes the entry/total budget.
+  // It only serves as a hint that costs nothing when wrong; the bounded inflate
+  // stops the moment the real output passes the entry/total budget.
   const allowance = Math.min(MAX_ENTRY_SIZE, budget.remaining);
   if (allowance <= 0) throw new Error("archive decompression budget exhausted");
   // Charge the allowance up front; refund the unused part only on success. A
@@ -234,7 +252,10 @@ function extractEntry(
       return compressed.slice();
     }
     if (method === 8) {
-      const data = inflateRawBounded(compressed, allowance, `zip entry ${safeReportText(name, 80)}`);
+      const tryExact = sizes.honest && compressedSize <= MAX_EXACT_INPUT && uncompressedSize <= allowance;
+      const exact = tryExact ? inflateRawExact(compressed, uncompressedSize) : undefined;
+      if (tryExact && exact === undefined) sizes.honest = false;
+      const data = exact ?? inflateRawBounded(compressed, allowance, `zip entry ${safeReportText(name, 80)}`);
       budget.remaining += allowance - data.length;
       return data;
     }

@@ -10,6 +10,7 @@ import { decodePng, readPngHeader, settleModelTexture } from "../src/image/png.j
 import { zlibOptimal } from "../src/image/deflateOptimal.js";
 import { crushPng } from "../src/image/pngCrush.js";
 import { VirtualFs } from "../src/io/vfs.js";
+import { readZipDetailed } from "../src/io/zip.js";
 import { minifyJsonText } from "../src/java/minifyJson.js";
 import { verifyJavaPack, verifyLosslessPacks } from "../src/verify/lossless.js";
 
@@ -253,6 +254,41 @@ describe("optimizeOgg", () => {
     damaged[tone.length >> 1]! ^= 0x55;
     expect(optimizeOgg(damaged)).toBeUndefined();
   });
+
+  it("refuses a tiny header that claims gigabytes of codebooks", () => {
+    const setup: number[] = [];
+    let at = 0;
+    const bits = (value: number, count: number): void => {
+      for (let i = 0; i < count; i++, at++) {
+        if ((at & 7) === 0) setup.push(0);
+        if (Math.floor(value / 2 ** i) & 1) setup[at >> 3]! |= 1 << (at & 7);
+      }
+    };
+    for (const byte of [5, ...Buffer.from("vorbis")]) bits(byte, 8);
+    bits(255, 8);
+    // 256 ordered codebooks of 2^20 entries, all 20 bits long.
+    for (let i = 0; i < 256; i++) {
+      for (const [value, count] of [[0x564342, 24], [1, 16], [1 << 20, 24], [1, 1], [19, 5], [1 << 20, 21], [0, 4]]) bits(value!, count!);
+    }
+    const page = (packet: number[], sequence: number, flags: number): Buffer => {
+      const lacing = [...new Array<number>(Math.floor(packet.length / 255)).fill(255), packet.length % 255];
+      const out = Buffer.from([...Buffer.from("OggS"), 0, flags, ...new Array<number>(20).fill(0), lacing.length, ...lacing, ...packet]);
+      out[18] = sequence;
+      let crc = 0;
+      for (const byte of out) {
+        crc ^= byte << 24;
+        for (let k = 0; k < 8; k++) crc = crc & 0x80000000 ? (crc << 1) ^ 0x04c11db7 : crc << 1;
+      }
+      out.writeInt32LE(crc, 22);
+      return out;
+    };
+    const identification = [1, ...Buffer.from("vorbis"), 0, 0, 0, 0, 1, ...new Array<number>(16).fill(0), 0xb8, 1];
+    const comment = [3, ...Buffer.from("vorbis"), ...new Array<number>(9).fill(0)];
+    const file = Uint8Array.from([page(identification, 0, 2), page(comment, 1, 0), page(setup, 2, 4)].flatMap((p) => [...p]));
+    expect(file.length).toBeLessThan(4000);
+    // Reading them all takes 20 s and 7 GB, far past this test's time limit.
+    expect(optimizeOgg(file)).toBeUndefined();
+  });
 });
 
 describe("minifyJsonText", () => {
@@ -313,6 +349,24 @@ describe("optimizeJavaPack", () => {
       "assets/c/shaders/core/x.fsh",
       "assets/c/textures/item/a.png",
     ]);
+  });
+
+  it("keeps every file the game can tell apart, and the copy it would load", async () => {
+    const before = "assets/a/optifine/Foo.properties";
+    const files = { "pack.mcmeta": JSON.stringify({ pack: { pack_format: 15 } }), [before]: "upper", "assets/a/optifine/foo.properties": "lower" };
+    const both = readZipDetailed((await optimizeJavaPack(zipOf(files))).zip, undefined, true).vfs;
+    expect(both.readText(before)).toBe("upper");
+    expect(both.readText("assets/a/optifine/foo.properties")).toBe("lower");
+
+    // Rename the second entry to the first's name: Java's ZipFile finds the last one.
+    const twice = zipOf(files);
+    const to = new TextEncoder().encode("Foo.properties");
+    const find = (): number => Buffer.from(twice).indexOf("foo.properties");
+    for (let i = find(); i >= 0; i = find()) twice.set(to, i);
+    const { zip, report } = await optimizeJavaPack(twice);
+    expect(readZip(zip).readText(before)).toBe("lower");
+    expect(report.files).toBe(2);
+    expect(verifyJavaPack(twice, zip, report.removed)).toEqual([]);
   });
 
   it("rejects a zip that is not a resource pack", async () => {

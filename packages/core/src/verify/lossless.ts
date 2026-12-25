@@ -108,8 +108,8 @@ const CONVENTION_FILES = ["pack_icon.png"];
  * be gone.
  */
 export function verifyJavaPack(original: Uint8Array, optimized: Uint8Array, removed: string[]): LosslessIssue[] {
-  const ref = readZipDetailed(original).vfs;
-  const opt = readZipDetailed(optimized).vfs;
+  const ref = readZipDetailed(original, undefined, true).vfs;
+  const opt = readZipDetailed(optimized, undefined, true).vfs;
   const refPixels = new PixelIndex(ref);
   const optPixels = new PixelIndex(opt);
   const issues: LosslessIssue[] = [];

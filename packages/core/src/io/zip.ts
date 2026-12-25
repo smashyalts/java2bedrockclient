@@ -17,9 +17,9 @@ export interface ReadZipResult {
  * tolerates deliberately corrupted archives ("pack protection"); unreadable
  * entries are reported, not fatal.
  */
-export function readZipDetailed(bytes: Uint8Array, budget?: ByteBudget): ReadZipResult {
+export function readZipDetailed(bytes: Uint8Array, budget?: ByteBudget, asGame = false): ReadZipResult {
   if (isGzip(bytes)) return readTarGzDetailed(bytes, budget);
-  const result = readZipResilient(bytes, budget);
+  const result = readZipResilient(bytes, budget, asGame);
   const vfs = new VirtualFs();
   for (const entry of result.entries) {
     vfs.write(entry.name, entry.data);

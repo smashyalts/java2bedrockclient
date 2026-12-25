@@ -65,7 +65,7 @@ const FIXED_FORMAT = /\/textures\/entity\/(banner|shield)/;
 const FIRST_MODERN_FORMAT = 4;
 
 export async function optimizeJavaPack(bytes: Uint8Array, options: OptimizeJavaOptions = {}): Promise<OptimizeJavaResult> {
-  const { vfs, failed } = readZipDetailed(bytes);
+  const { vfs, failed } = readZipDetailed(bytes, undefined, true);
   if (vfs.list({ prefix: "assets/" }).length === 0 && !vfs.has("pack.mcmeta")) {
     throw new Error("Nothing to optimize: the upload has no assets folder and no pack.mcmeta at its root.");
   }
